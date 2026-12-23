@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { use, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ArrowLeft, Check, CircleHelp, Clock3, FilePenLine, Sparkles, UserRound, X } from "lucide-react";
 import { ExamModeToggle } from "@/components/examiner/exam-mode-toggle";
@@ -32,7 +32,8 @@ function EssayText({ text, annotations }: { text: string; annotations: ReviewQue
   return <p className="whitespace-pre-wrap text-[15px] leading-7 text-ink">{parts}</p>;
 }
 
-export default function AttemptReviewPage({ params }: { params: { sessionId: string; attemptId: string } }) {
+export default function AttemptReviewPage({ params: paramsPromise }: { params: Promise<{ sessionId: string; attemptId: string }> }) {
+  const params = use(paramsPromise);
   const { lang, t } = useLang();
   const [data, setData] = useState<AttemptReview | null>(null);
   const [error, setError] = useState("");

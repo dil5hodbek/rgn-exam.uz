@@ -147,6 +147,8 @@ export function EntryShell({ children }: { children: ReactNode }) {
     <main className="demo">
       <div className="demo-card">
         <header className="demo-hero">
+          {/* Plain link: leaving the entry screens reloads the page. */}
+          {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
           <a href="/" aria-label={t("Bosh sahifa", "Home")}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img className="brand brand-white" src={LOGO} width={204} height={52} alt={t("Registon o‘quv markazi", "Registon learning centre")} />

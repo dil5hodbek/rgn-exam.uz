@@ -16,10 +16,13 @@ export const metadata: Metadata = {
 // set to true to bring it back.
 const CURSOR_TRAIL_ENABLED = false;
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
-  const lang = getLang();
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const lang = await getLang();
   return (
     <html lang={lang} suppressHydrationWarning>
+      {/* Served from public/ as is; the bundler can't resolve it from globals.css. */}
+      {/* eslint-disable-next-line @next/next/no-css-tags */}
+      <head><link rel="stylesheet" href="/fonts/fonts.css" /></head>
       <body><Providers lang={lang}><NavigationProgress />{children}{CURSOR_TRAIL_ENABLED && <CursorGlow />}</Providers></body>
     </html>
   );

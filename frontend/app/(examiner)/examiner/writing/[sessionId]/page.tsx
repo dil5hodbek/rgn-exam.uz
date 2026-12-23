@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, ArrowLeft, ChevronRight, ShieldOff, Sparkles } from "lucide-react";
@@ -11,7 +11,8 @@ import { variantName, variantTag } from "@/lib/exam-types";
 import { cn, formatDuration } from "@/lib/utils";
 
 /** One exam's results: every student, their score, leaves and writing grades. */
-export default function SessionResultsPage({ params }: { params: { sessionId: string } }) {
+export default function SessionResultsPage({ params: paramsPromise }: { params: Promise<{ sessionId: string }> }) {
+  const params = use(paramsPromise);
   const { lang, t } = useLang();
   const router = useRouter();
   const [data, setData] = useState<SessionResults | null>(null);

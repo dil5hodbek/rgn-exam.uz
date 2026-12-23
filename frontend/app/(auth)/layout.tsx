@@ -4,8 +4,8 @@ import { LangToggle } from "@/components/lang-toggle";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { getT } from "@/lib/lang-server";
 
-export default function AuthLayout({ children }: { children: React.ReactNode }) {
-  const t = getT();
+export default async function AuthLayout({ children }: { children: React.ReactNode }) {
+  const t = await getT();
   return (
     <main className="auth-layout noise relative min-h-screen overflow-hidden bg-surface">
       <header className="auth-header relative z-10 flex items-center justify-between px-5 py-5 sm:px-10"><Logo href="/" /><div className="flex items-center gap-1"><LangToggle /><ThemeToggle /></div></header>

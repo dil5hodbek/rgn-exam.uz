@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, CheckCircle2, Clock3, Hourglass, PauseCircle, ShieldX } from "lucide-react";
@@ -15,7 +15,8 @@ const POLL_MS = 2500;
  * here until the examiner approves them, then the attempt starts by itself.
  * Coming back later (closed tab, lost connection) lands here too and drops
  * them straight back into the same attempt. */
-export default function ExamSessionRoom({ params }: { params: { sessionId: string } }) {
+export default function ExamSessionRoom({ params: paramsPromise }: { params: Promise<{ sessionId: string }> }) {
+  const params = use(paramsPromise);
   const { t } = useLang();
   const router = useRouter();
   const [session, setSession] = useState<MySession | null>(null);

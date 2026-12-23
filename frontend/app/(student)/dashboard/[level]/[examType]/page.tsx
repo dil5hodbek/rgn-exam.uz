@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { use, useEffect, useState } from "react";
 import { ArrowLeft, FileQuestion, FileText, KeyRound, Lock, Play, Shuffle } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -19,7 +19,8 @@ type Variant = {
   locked: boolean;
 };
 
-export default function VariantsPage({ params }: { params: { level: string; examType: string } }) {
+export default function VariantsPage({ params: paramsPromise }: { params: Promise<{ level: string; examType: string }> }) {
+  const params = use(paramsPromise);
   const { t } = useLang();
   const [variants, setVariants] = useState<Variant[]>([]);
   const [loaded, setLoaded] = useState(false);

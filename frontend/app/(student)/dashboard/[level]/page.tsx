@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { use, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, BookMarked, Check, ClipboardCheck, GraduationCap, Hourglass, Layers, Lock, Trophy } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -30,7 +30,8 @@ function ProgressRing({ value }: { value: number }) {
   </span>;
 }
 
-export default function LevelPage({ params }: { params: { level: string } }) {
+export default function LevelPage({ params: paramsPromise }: { params: Promise<{ level: string }> }) {
+  const params = use(paramsPromise);
   const { lang, t } = useLang();
   const [examTypes, setExamTypes] = useState<ExamType[]>([]);
   const [variants, setVariants] = useState<Record<string, Variant[]>>({});

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { use, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, ArrowLeft, Award, Check, Clock3, RotateCcw, Target, Trophy, X } from "lucide-react";
 import Link from "next/link";
@@ -36,7 +36,8 @@ function formatAnswer(value: unknown, fallback: string) {
   return String(value);
 }
 
-export default function ResultPage({ params }: { params: { level: string; examType: string; variant: string; attemptId: string } }) {
+export default function ResultPage({ params: paramsPromise }: { params: Promise<{ level: string; examType: string; variant: string; attemptId: string }> }) {
+  const params = use(paramsPromise);
   const { lang, t } = useLang();
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState("");

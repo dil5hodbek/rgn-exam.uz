@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle, ArrowLeft, Camera, Check, CheckCheck, Clock3, Copy, FileSpreadsheet, KeyRound, LogOut, Pause, Pencil, Play, RefreshCw, Send, Target, ShieldOff, UserX, Wifi, WifiOff, X,
@@ -17,7 +17,8 @@ import { cn, formatDuration } from "@/lib/utils";
 
 const POLL_MS = 3000;
 
-export default function SessionMonitor({ params }: { params: { sessionId: string } }) {
+export default function SessionMonitor({ params: paramsPromise }: { params: Promise<{ sessionId: string }> }) {
+  const params = use(paramsPromise);
   const { lang, t } = useLang();
   const { confirm, dialog } = useConfirm();
   const [session, setSession] = useState<SessionDetail | null>(null);

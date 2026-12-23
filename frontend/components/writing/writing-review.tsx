@@ -29,7 +29,7 @@ const STATUS_META: Record<Submission["status"], { label: string; className: stri
 function AnnotatedText({ text, annotations, containerRef }: {
   text: string;
   annotations: Annotation[];
-  containerRef?: React.RefObject<HTMLDivElement>;
+  containerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   const sorted = [...annotations].sort((a, b) => a.start - b.start);
   const parts: React.ReactNode[] = [];
