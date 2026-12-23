@@ -2,6 +2,7 @@ import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_password, normalize_phone
@@ -34,8 +35,12 @@ async def create_teacher(
         phone_number=phone, password_hash=hash_password(payload.password), role=Role.TEACHER,
     )
     db.add(teacher)
-    await write_audit(db, admin_id, "teacher.create", "User", None, {"phone_number": phone}, ip_address)
-    await db.commit()
+    try:
+        await write_audit(db, admin_id, "teacher.create", "User", None, {"phone_number": phone}, ip_address)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "An account with this phone number already exists.") from exc
     await db.refresh(teacher)
     return {
         "id": teacher.id, "first_name": teacher.first_name, "last_name": teacher.last_name,

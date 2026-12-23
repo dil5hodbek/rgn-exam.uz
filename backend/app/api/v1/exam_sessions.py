@@ -24,6 +24,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.attempts import attempt_sections, create_attempt, finalize_attempt
@@ -202,8 +204,14 @@ async def join_session(payload: JoinRequest, user: User = Depends(current_user),
         ExamSessionParticipant.session_id == session.id, ExamSessionParticipant.user_id == user.id,
     ))
     if participant is None:
-        participant = ExamSessionParticipant(session_id=session.id, user_id=user.id)
-        db.add(participant)
+        # A double tap sends two joins at once: the second insert is a no-op.
+        await db.execute(
+            pg_insert(ExamSessionParticipant).values(session_id=session.id, user_id=user.id)
+            .on_conflict_do_nothing(index_elements=["session_id", "user_id"])
+        )
+        participant = await db.scalar(select(ExamSessionParticipant).where(
+            ExamSessionParticipant.session_id == session.id, ExamSessionParticipant.user_id == user.id,
+        ))
     elif participant.status == ParticipantStatus.REMOVED.value:
         raise HTTPException(403, "Examiner sizni bu imtihondan chiqarib yuborgan.")
     elif participant.status == ParticipantStatus.REJECTED.value:
@@ -871,8 +879,12 @@ async def update_student(
     if payload.exam_mode is not None:
         student.exam_mode_enabled = payload.exam_mode
         changes["exam_mode"] = payload.exam_mode
-    await write_audit(db, user.id, "examiner.student.update", "User", str(student.id), changes, _ip(request))
-    await db.commit()
+    try:
+        await write_audit(db, user.id, "examiner.student.update", "User", str(student.id), changes, _ip(request))
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "Bu username band.") from exc
     await db.refresh(student)
     return await student_response(db, student)
 

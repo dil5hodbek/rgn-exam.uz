@@ -20,7 +20,8 @@ def upgrade():
     op.execute(sa.text(
         "INSERT INTO levels (id, name, slug, description, order_index) "
         "SELECT CAST(:id AS uuid), 'Advanced', 'advanced', 'IELTS preparation and confident, complex English.', "
-        "COALESCE((SELECT MAX(order_index) FROM levels), 0) + 1 "
+        # On an empty database the seed adds the first four levels afterwards.
+        "COALESCE((SELECT MAX(order_index) FROM levels), 4) + 1 "
         "WHERE NOT EXISTS (SELECT 1 FROM levels WHERE slug = 'advanced' OR name = 'Advanced')"
     ).bindparams(id=str(uuid.uuid4())))
 

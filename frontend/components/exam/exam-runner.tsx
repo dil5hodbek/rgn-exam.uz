@@ -16,7 +16,7 @@ import { useConfirm } from "@/components/ui/use-confirm";
 import { useLang } from "@/lib/i18n";
 import { sanitizeHtml } from "@/lib/sanitize";
 import { Input } from "@/components/ui/input";
-import { api, mediaUrl } from "@/lib/api";
+import { api, ApiError, mediaUrl } from "@/lib/api";
 import { cn, formatDuration } from "@/lib/utils";
 import {
   answerChoices, choiceGridClass, exampleAnswerText, hasAnswer, inlineAlternative,
@@ -577,13 +577,19 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
   async function submit() {
     if (!attemptId) return;
     setLeaving(true);
+    // 409 while saving: the time is up (or another tab already submitted) and
+    // the server takes no more changes. 409 while submitting: it is already
+    // submitted. Neither may keep the student from finishing the exam.
+    const unlessClosed = (reason: unknown) => {
+      if (!(reason instanceof ApiError && reason.status === 409)) throw reason;
+    };
     try {
-      await saveAnswers();
+      await saveAnswers().catch(unlessClosed);
+      await api(`/attempts/${attemptId}/submit`, { method: "POST" }).catch(unlessClosed);
       try {
         localStorage.removeItem(`exam-progress:${attemptId}`);
         localStorage.removeItem(`exam-position:${attemptId}`);
       } catch { /* ignore */ }
-      await api(`/attempts/${attemptId}/submit`, { method: "POST" });
       router.push(`${resultBasePath}/${attemptId}`);
     } catch (reason) {
       setLeaving(false);

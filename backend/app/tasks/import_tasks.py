@@ -10,7 +10,6 @@ import base64
 import logging
 import uuid
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
 
@@ -40,6 +39,18 @@ def run_docx_import_task(job_id: str, variant_id: str, file_b64: str, admin_id: 
 @celery_app.task(name="import.run_answers_import")
 def run_answers_import_task(job_id: str, variant_id: str, file_b64: str, admin_id: str) -> None:
     asyncio.run(_run_answers_import(job_id, variant_id, base64.b64decode(file_b64), admin_id))
+
+
+async def _fail_job(db, job_id: str, exc: Exception) -> None:
+    """Close the job as FAILED even when the session itself is broken — a job
+    left in PROCESSING keeps the admin's screen waiting forever."""
+    await db.rollback()
+    job = await db.get(ImportJob, uuid.UUID(job_id), populate_existing=True)
+    if job:
+        job.status = ImportStatus.FAILED
+        job.result = {"message": str(exc)}
+        job.progress = 100
+        await db.commit()
 
 
 async def _run_docx_import(job_id: str, variant_id: str, data: bytes, admin_id: str, ip_address: str | None) -> None:
@@ -80,7 +91,9 @@ async def _run_docx_import_body(job_id, variant_id, data, admin_id, ip_address, 
             if not section:
                 section = Section(test_variant_id=variant.id, title="Exercises", order_index=1)
                 db.add(section)
-                await db.flush()
+                # Committed on its own so a failing first exercise can't undo it.
+                await db.commit()
+            section_id = section.id
 
             created = []
             for payload in payloads:
@@ -94,6 +107,10 @@ async def _run_docx_import_body(job_id, variant_id, data, admin_id, ip_address, 
                     })
                 except Exception:
                     await db.rollback()
+                    # A rollback expires every loaded row; reload what the rest
+                    # of the loop needs (async sessions can't do it lazily).
+                    section = await db.get(Section, section_id, populate_existing=True)
+                    job = await db.get(ImportJob, uuid.UUID(job_id), populate_existing=True)
                     logger.warning("Import job %s: could not save task %s", job_id, payload["title"], exc_info=True)
                     warnings.append(f"“{payload['title']}” was skipped: could not be saved.")
 
@@ -105,12 +122,10 @@ async def _run_docx_import_body(job_id, variant_id, data, admin_id, ip_address, 
                 job.result = {"created": len(created), "exercises": created}
             job.progress = 100
             job.warnings = warnings
+            await db.commit()
         except Exception as exc:
             logger.exception("Import job %s failed", job_id)
-            job.status = ImportStatus.FAILED
-            job.result = {"message": str(exc)}
-            job.progress = 100
-        await db.commit()
+            await _fail_job(db, job_id, exc)
 
 
 async def _run_answers_import(job_id: str, variant_id: str, data: bytes, admin_id: str) -> None:
@@ -124,6 +139,7 @@ async def _run_answers_import(job_id: str, variant_id: str, data: bytes, admin_i
 async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLocal) -> None:
     from app.services.audit import write_audit
     from app.services.docx_import import _extract_lines, ai_available, ai_match_answers, normalise_answer
+    from app.services.numbering import is_superseded
 
     async with SessionLocal() as db:
         job = await db.get(ImportJob, uuid.UUID(job_id))
@@ -154,7 +170,14 @@ async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLo
             tasks = [
                 t for section in sorted(variant.sections, key=lambda s: s.order_index)
                 for t in sorted(section.tasks, key=lambda t: t.order_index or 0)
+                if not (t.metadata_json or {}).get("superseded")
             ]
+
+            def active_questions(task):
+                # Replaced versions are invisible in the builder: numbering them
+                # would shift every code after them and change old results.
+                return sorted((q for q in task.questions if not is_superseded(q)), key=lambda q: q.order_index or 0)
+
             for ti, task in enumerate(tasks, start=1):
                 interaction = (task.metadata_json or {}).get("interaction") or {}
                 kind = interaction.get("kind") or ""
@@ -172,7 +195,7 @@ async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLo
                         "  note: rows starting with 'Reply ·' take the LETTER of the matching reply; "
                         "other rows take the word from the box."
                     )
-                for qi, question in enumerate(sorted(task.questions, key=lambda q: q.order_index or 0), start=1):
+                for qi, question in enumerate(active_questions(task), start=1):
                     code = f"e{ti}q{qi}"
                     code_map[code] = (task, question)
                     line = f"  {code}: {question.prompt}"
@@ -223,7 +246,7 @@ async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLo
             unanswered = [
                 f"e{ti}q{qi}"
                 for ti, task in enumerate(tasks, start=1) if task.type not in manual_types
-                for qi, question in enumerate(sorted(task.questions, key=lambda q: q.order_index or 0), start=1)
+                for qi, question in enumerate(active_questions(task), start=1)
                 if f"e{ti}q{qi}" not in {m["code"] for m in matches} and not question.is_example
             ]
             if unanswered:
@@ -240,9 +263,7 @@ async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLo
             job.progress = 100
             job.warnings = warnings
             job.result = {"updated": updated}
+            await db.commit()
         except Exception as exc:
             logger.exception("Import job %s failed", job_id)
-            job.status = ImportStatus.FAILED
-            job.result = {"message": str(exc)}
-            job.progress = 100
-        await db.commit()
+            await _fail_job(db, job_id, exc)

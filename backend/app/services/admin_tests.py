@@ -163,7 +163,15 @@ async def delete_variant(db: AsyncSession, admin_id: uuid.UUID, ip_address: str 
     if attempts:
         await db.execute(delete(Attempt).where(Attempt.test_variant_id == variant_id))
     await db.delete(variant)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # Mixed (random/level) tests borrow exercises from other variants.
+        await db.rollback()
+        raise HTTPException(
+            409, "Students answered exercises of this test inside mixed tests, so it cannot be deleted. "
+                 "Move it to draft instead.",
+        ) from exc
 
 
 async def publish_variant(db: AsyncSession, admin_id: uuid.UUID, ip_address: str | None, variant_id: uuid.UUID) -> dict:

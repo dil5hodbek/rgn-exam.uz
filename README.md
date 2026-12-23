@@ -145,8 +145,8 @@ Admin
 ### Docker (eng oson)
 
 ```bash
-git clone https://github.com/dil5hodbek/examflow.git
-cd examflow
+git clone https://github.com/dil5hodbek/rgn-exam.uz.git
+cd rgn-exam.uz
 cp .env.example .env
 # .env ichida TELEGRAM_BOT_TOKEN ni to'ldiring (ixtiyoriy)
 docker compose up --build

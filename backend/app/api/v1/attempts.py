@@ -199,9 +199,13 @@ async def create_attempt(
             exam_session_id=exam_session_id, awaiting_start=True,
         )
         db.add(attempt)
-        await db.commit()
-        await db.refresh(attempt)
+        # Not committed here: the caller holds a lock on the participant row and
+        # must store attempt.id on it in the same transaction, or a second
+        # "start" request would slip in between and create another attempt.
+        await db.flush()
         return attempt
+    # Two "open" requests at once (double click, two tabs) must share one attempt.
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"attempt:{user_id}:{variant.id}", 0))))
     is_level_test = primary_task_ids is not None
     existing = await db.scalar(select(Attempt).where(
         Attempt.user_id == user_id, Attempt.test_variant_id == variant.id,
@@ -288,6 +292,16 @@ async def open_exam(
     }
 
 
+async def active_task_ids(db: AsyncSession, variant_id: uuid.UUID) -> list[uuid.UUID]:
+    """A variant's exercises that can go into a new mixed test (replaced
+    ones are never shown, so drawing them would just shorten the test)."""
+    rows = (await db.execute(
+        select(Task.id, Task.metadata_json).join(Section, Section.id == Task.section_id)
+        .where(Section.test_variant_id == variant_id)
+    )).all()
+    return [task_id for task_id, metadata in rows if not (metadata or {}).get("superseded")]
+
+
 # The fraction of a random test's exercises pulled from the OTHER exam type
 # at the same level (e.g. a Mid-course random test is 75% Mid-course + 25%
 # End-course exercises), per the product decision to mix study material
@@ -322,10 +336,7 @@ async def cross_exam_type_task_ids(
     if not other_variant_ids:
         return []
     other_variant_id = random.choice(other_variant_ids)
-    other_task_ids = (await db.execute(
-        select(Task.id).join(Section, Section.id == Task.section_id)
-        .where(Section.test_variant_id == other_variant_id)
-    )).scalars().all()
+    other_task_ids = await active_task_ids(db, other_variant_id)
     if not other_task_ids:
         return []
     sample_size = max(1, round(primary_task_count * CROSS_EXAM_TYPE_SHARE))
@@ -403,17 +414,11 @@ async def start_level_test_attempt(
     primary_variant_id, level_id, _primary_exam_type_id = random.choice(primary_rows)
     variant = await db.get(TestVariant, primary_variant_id)
 
-    primary_task_ids_all = (await db.execute(
-        select(Task.id).join(Section, Section.id == Task.section_id)
-        .where(Section.test_variant_id == variant.id)
-    )).scalars().all()
+    primary_task_ids_all = await active_task_ids(db, variant.id)
     other_task_ids_all: list[uuid.UUID] = []
     if other_rows:
         other_variant_id, _, _ = random.choice(other_rows)
-        other_task_ids_all = list((await db.execute(
-            select(Task.id).join(Section, Section.id == Task.section_id)
-            .where(Section.test_variant_id == other_variant_id)
-        )).scalars().all())
+        other_task_ids_all = await active_task_ids(db, other_variant_id)
 
     if other_task_ids_all:
         primary_sample_size = max(1, round(len(primary_task_ids_all) * LEVEL_TEST_SHARE))
@@ -438,6 +443,24 @@ async def start_level_test_attempt(
     }
 
 
+async def lock_attempt(db: AsyncSession, attempt_id: uuid.UUID) -> Attempt | None:
+    """Lock the attempt row until the transaction ends and re-read it, so
+    saving, submitting and an examiner's force-submit happen one at a time."""
+    return await db.scalar(
+        select(Attempt).where(Attempt.id == attempt_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def attempt_task_filter(attempt: Attempt):
+    """SQL condition (on Section joined to Task): the exercises that belong to
+    this attempt — see attempt_sections for how mixed attempts are built."""
+    primary = Section.test_variant_id == attempt.test_variant_id
+    if attempt.primary_task_ids is not None:
+        primary = primary & Task.id.in_(attempt.primary_task_ids)
+    return primary | Task.id.in_(attempt.extra_task_ids or [])
+
+
 async def owned_attempt(db: AsyncSession, attempt_id: uuid.UUID, user_id: uuid.UUID) -> Attempt:
     attempt = await db.scalar(select(Attempt).where(Attempt.id == attempt_id, Attempt.user_id == user_id))
     if not attempt:
@@ -456,7 +479,12 @@ async def touch_participant(db: AsyncSession, attempt: Attempt) -> None:
         await db.commit()
 
 
-async def ensure_attempt_time(db: AsyncSession, attempt: Attempt) -> None:
+# The exam screen saves its last answers the moment its clock reaches zero, so
+# that request always arrives slightly late. Accept it instead of losing them.
+SAVE_GRACE_SECONDS = 30
+
+
+async def ensure_attempt_time(db: AsyncSession, attempt: Attempt, grace_seconds: int = 0) -> None:
     # Answering without pressing "Start" (e.g. straight through the API) still
     # starts the clock, so the briefing can never be used to freeze time.
     if begin_clock(attempt):
@@ -466,7 +494,7 @@ async def ensure_attempt_time(db: AsyncSession, attempt: Attempt) -> None:
         if attempt.paused_at is not None:
             raise HTTPException(423, {"code": "EXAM_PAUSED", "message": PAUSED_MESSAGE})
     limit = await attempt_time_limit(db, attempt)
-    if limit and attempt_elapsed_seconds(attempt) >= limit * 60:
+    if limit and attempt_elapsed_seconds(attempt) >= limit * 60 + grace_seconds:
         raise HTTPException(409, "The test time has expired. Submit the saved answers.")
 
 
@@ -576,15 +604,16 @@ async def record_violation(
         if attempt.paused_at is not None or not participant or participant.status != "APPROVED":
             return result
     kind = str((payload or {}).get("kind", ""))
-    attempt.violation_count = (attempt.violation_count or 0) + 1
+    if (attempt.violation_count or 0) < MAX_EXAM_VIOLATIONS:  # else: already being submitted
+        attempt.violation_count = (attempt.violation_count or 0) + 1
     if kind == "screenshot":
         attempt.screenshot_count = (attempt.screenshot_count or 0) + 1
     count = attempt.violation_count
+    await db.commit()
     if count >= MAX_EXAM_VIOLATIONS:
         await finalize_attempt(db, attempt)
         return {"violations": count, "max_violations": MAX_EXAM_VIOLATIONS, "submitted": True,
                 "kind": kind if kind in VIOLATION_KINDS else None}
-    await db.commit()
     return {"violations": count, "max_violations": MAX_EXAM_VIOLATIONS, "submitted": False}
 
 
@@ -641,7 +670,7 @@ async def restart_attempt(attempt_id: uuid.UUID, user: User = Depends(current_us
     await db.commit()
     redis = redis_client()
     try:
-        await redis.delete(f"attempt-checked:{attempt.id}")
+        await redis.delete(f"attempt-checked:{attempt.id}", f"attempt-paused:{attempt.id}")
     finally:
         await redis.aclose()
 
@@ -651,15 +680,12 @@ async def save_answers(attempt_id: uuid.UUID, payload: AnswerBatch, user: User =
     attempt = await owned_attempt(db, attempt_id, user.id)
     if attempt.status != AttemptStatus.IN_PROGRESS:
         raise HTTPException(409, "This attempt has already been submitted.")
-    await ensure_attempt_time(db, attempt)
+    await ensure_attempt_time(db, attempt, grace_seconds=SAVE_GRACE_SECONDS)
     question_tasks = dict((await db.execute(
         select(Question.id, Question.task_id)
         .join(Task, Task.id == Question.task_id)
         .join(Section, Section.id == Task.section_id)
-        .where(
-            (Section.test_variant_id == attempt.test_variant_id)
-            | (Task.id.in_(attempt.extra_task_ids or []))
-        )
+        .where(attempt_task_filter(attempt))
     )).all())
     submitted = {item.question_id: item for item in payload.answers}
     invalid_ids = set(submitted) - set(question_tasks)
@@ -672,12 +698,16 @@ async def save_answers(attempt_id: uuid.UUID, payload: AnswerBatch, user: User =
         finished = await redis.smembers(f"attempt-checked:{attempt.id}")
     finally:
         await redis.aclose()
+    attempt = await lock_attempt(db, attempt.id)
+    if attempt is None or attempt.status != AttemptStatus.IN_PROGRESS:
+        raise HTTPException(409, "This attempt has already been submitted.")
+    existing = {row.question_id: row for row in (await db.execute(select(AttemptAnswer).where(
+        AttemptAnswer.attempt_id == attempt.id, AttemptAnswer.question_id.in_(list(submitted)),
+    ))).scalars().all()}
     for item in submitted.values():
         if str(question_tasks[item.question_id]) in finished:
             continue
-        answer = await db.scalar(select(AttemptAnswer).where(
-            AttemptAnswer.attempt_id == attempt.id, AttemptAnswer.question_id == item.question_id
-        ))
+        answer = existing.get(item.question_id)
         if answer:
             answer.student_answer, answer.flagged, answer.updated_at = item.answer, item.flagged, datetime.now(timezone.utc)
         else:
@@ -711,10 +741,7 @@ async def check_exercise(
     task = await db.scalar(
         select(Task)
         .join(Section, Section.id == Task.section_id)
-        .where(
-            Task.id == task_id,
-            (Section.test_variant_id == attempt.test_variant_id) | (Task.id.in_(attempt.extra_task_ids or [])),
-        )
+        .where(Task.id == task_id, attempt_task_filter(attempt))
         .options(selectinload(Task.questions))
     )
     if not task:
@@ -799,23 +826,65 @@ async def submit(attempt_id: uuid.UUID, user: User = Depends(current_user), db: 
     return await finalize_attempt(db, attempt)
 
 
+def submit_result(attempt: Attempt) -> dict:
+    return {
+        "status": attempt.status, "score": float(attempt.total_score or 0),
+        "max_score": float(attempt.max_score or 0), "percentage": attempt.percentage,
+    }
+
+
+async def ai_verdicts(db: AsyncSession, attempt: Attempt, known: dict) -> dict:
+    """AI grades for the attempt's open (writing/speaking) answers, keyed by
+    question and answer text; `known` ones are kept. All questions are asked
+    concurrently, so submit time doesn't grow with their number."""
+    rows = (await db.execute(
+        select(AttemptAnswer.student_answer, Question, Task)
+        .join(Question, Question.id == AttemptAnswer.question_id)
+        .join(Task, Task.id == Question.task_id)
+        .where(
+            AttemptAnswer.attempt_id == attempt.id, Task.type.in_(MANUAL_TASK_TYPES),
+            Question.is_example.is_(False),
+        )
+    )).all()
+    jobs = [
+        (text, question, task) for text, question, task in rows
+        if text not in (None, "", []) and (question.id, str(text)) not in known
+    ]
+    if not jobs:
+        return known
+    graded = await asyncio.gather(*(
+        ai_grade_text(
+            task.instructions or "", question.prompt or "", str(text), float(question.points),
+            ((task.metadata_json or {}).get("interaction") or {}).get("min_words"),
+            ((task.metadata_json or {}).get("interaction") or {}).get("max_words"),
+        )
+        for text, question, task in jobs
+    ))
+    return {**known, **{(question.id, str(text)): verdict for (text, question, _), verdict in zip(jobs, graded)}}
+
+
 async def finalize_attempt(db: AsyncSession, attempt: Attempt) -> dict:
     """Grade and close an attempt. Shared by the student's own submit and an
-    examiner's force-submit (exam_sessions.py)."""
+    examiner's force-submit (exam_sessions.py). Safe to call twice at once:
+    the second caller gets the first one's result."""
+    # The AI can take many seconds, so it runs before the row is locked —
+    # otherwise the student's autosave and the examiner's screen would hang.
+    verdicts = await ai_verdicts(db, attempt, {})
+    attempt = await lock_attempt(db, attempt.id)
+    if attempt is None:
+        raise HTTPException(404, "Attempt not found.")
+    if attempt.status != AttemptStatus.IN_PROGRESS:
+        return submit_result(attempt)
+    # Anything written while the AI was reading is graded now (normally nothing).
+    verdicts = await ai_verdicts(db, attempt, verdicts)
     saved_answers = (await db.execute(
         select(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)
     )).scalars().all()
     answer_map = {row.question_id: row for row in saved_answers}
-    variant = await attempt_variant(db, attempt)
     sections = await attempt_sections(db, attempt)
     total = 0.0
     maximum = 0.0
     pending = False
-    # AI-graded (writing/speaking) answers are collected here instead of being
-    # awaited one at a time — a test with several such questions used to pay
-    # their OpenRouter latency sequentially (multiplying submit time by the
-    # question count). They're fired concurrently after this loop instead.
-    ai_jobs: list[tuple[AttemptAnswer, Task, Question]] = []
     for section in sections:
         for task in section.tasks:
             task_superseded = (task.metadata_json or {}).get("superseded")
@@ -844,11 +913,23 @@ async def finalize_attempt(db: AsyncSession, attempt: Attempt) -> dict:
                 if answer.student_answer in (None, "", []):
                     answer.is_correct, answer.points_awarded = False, 0
                     continue
-                # Open writing/speaking answers are graded by the AI — queued
-                # here and run concurrently below (no teacher hand-off).
-                # Auto-gradable types keep the fast path.
+                # Open writing/speaking answers are graded by the AI (see
+                # ai_verdicts); auto-gradable types keep the fast path.
                 if task.type in MANUAL_TASK_TYPES:
-                    ai_jobs.append((answer, task, question))
+                    verdict = verdicts.get((question.id, str(answer.student_answer)))
+                    if verdict is not None:
+                        score, feedback = verdict
+                        answer.points_awarded = score
+                        answer.is_correct = score > 0
+                        answer.feedback = feedback
+                        answer.graded_at = datetime.now(timezone.utc)
+                        answer.graded_by = None  # AI, not a human reviewer
+                        total += score
+                    else:
+                        # AI unavailable — fall back to human review so the
+                        # answer is never silently zeroed.
+                        answer.is_correct, answer.points_awarded = None, None
+                        pending = True
                     continue
                 result = grade_answer(
                     task.type, answer.student_answer, question.correct_answer, question.accepted_answers,
@@ -858,30 +939,6 @@ async def finalize_attempt(db: AsyncSession, attempt: Attempt) -> dict:
                 pending = pending or result.needs_review
                 total += float(result.points or 0)
 
-    if ai_jobs:
-        verdicts = await asyncio.gather(*(
-            ai_grade_text(
-                task.instructions or "", question.prompt or "",
-                str(answer.student_answer or ""), float(question.points),
-                ((task.metadata_json or {}).get("interaction") or {}).get("min_words"),
-                ((task.metadata_json or {}).get("interaction") or {}).get("max_words"),
-            )
-            for answer, task, question in ai_jobs
-        ))
-        for (answer, _task, _question), verdict in zip(ai_jobs, verdicts):
-            if verdict is not None:
-                score, feedback = verdict
-                answer.points_awarded = score
-                answer.is_correct = score > 0
-                answer.feedback = feedback
-                answer.graded_at = datetime.now(timezone.utc)
-                answer.graded_by = None  # AI, not a human reviewer
-                total += score
-            else:
-                # AI unavailable — fall back to human review so the answer is
-                # never silently zeroed.
-                answer.is_correct, answer.points_awarded = None, None
-                pending = True
     attempt.total_score, attempt.max_score, attempt.percentage = scaled_score(total, maximum)
     now = datetime.now(timezone.utc)
     elapsed = int(attempt_elapsed_seconds(attempt, now))
@@ -892,10 +949,7 @@ async def finalize_attempt(db: AsyncSession, attempt: Attempt) -> dict:
     attempt.time_spent_seconds = max(0, min(elapsed, (await attempt_time_limit(db, attempt)) * 60))
     attempt.status = AttemptStatus.PENDING_REVIEW if pending else AttemptStatus.GRADED
     await db.commit()
-    return {
-        "status": attempt.status, "score": float(attempt.total_score),
-        "max_score": float(attempt.max_score), "percentage": attempt.percentage,
-    }
+    return submit_result(attempt)
 
 
 @router.get("/me/attempts", response_model=list[HistoryItemOut])
@@ -925,7 +979,7 @@ async def saved_questions(user: User = Depends(current_user), db: AsyncSession =
     """Every question the student bookmarked (flagged) during their attempts,
     newest first — the "Saved questions" review list."""
     rows = (await db.execute(
-        select(AttemptAnswer, Question, Task, TestVariant, Level, ExamType)
+        select(AttemptAnswer, Question, Task, TestVariant, Level, ExamType, Attempt.status)
         .join(Attempt, Attempt.id == AttemptAnswer.attempt_id)
         .join(Question, Question.id == AttemptAnswer.question_id)
         .join(Task, Task.id == Question.task_id)
@@ -941,14 +995,16 @@ async def saved_questions(user: User = Depends(current_user), db: AsyncSession =
         "question_id": question.id,
         "prompt": question.prompt,
         "options": question.options,
-        "correct_answer": question.correct_answer if variant.review_allowed else None,
+        # Never during the test itself — flagging a question would reveal it.
+        "correct_answer": question.correct_answer
+        if variant.review_allowed and status != AttemptStatus.IN_PROGRESS else None,
         "student_answer": answer.student_answer,
         "is_correct": answer.is_correct,
         "exercise_type": task.type,
         "test_title": variant.title,
         "level": level.name,
         "exam_type": exam_type.name,
-    } for answer, question, task, variant, level, exam_type in rows]
+    } for answer, question, task, variant, level, exam_type, status in rows]
 
 
 @router.get("/attempts/{attempt_id}/result")

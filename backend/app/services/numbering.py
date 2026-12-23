@@ -1,6 +1,11 @@
 from app.models import Question
 
 
+def is_superseded(question: Question) -> bool:
+    """An old version kept only for the results of students who answered it."""
+    return bool((question.rich_content or {}).get("superseded"))
+
+
 def renumber_questions(questions: list[Question]) -> None:
     """Renumber a task's questions to 1..N, in their current order.
 

@@ -2,6 +2,7 @@ import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_password, normalize_phone, normalize_username
@@ -50,8 +51,12 @@ async def create_examiner(
         role=Role.EXAMINER,
     )
     db.add(examiner)
-    await write_audit(db, admin_id, "examiner.create", "User", None, {"phone_number": phone}, ip_address)
-    await db.commit()
+    try:
+        await write_audit(db, admin_id, "examiner.create", "User", None, {"phone_number": phone}, ip_address)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "An account with this phone number or username already exists.") from exc
     await db.refresh(examiner)
     return _row(examiner)
 

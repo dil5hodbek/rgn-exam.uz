@@ -9,11 +9,10 @@ from app.services.exam_access import session_pass_marks
 from app.core.database import get_db
 from app.core.deps import require_teacher
 from app.models import (
-    Attempt, AttemptAnswer, AttemptStatus, ExamType, Level, Question, Role, Section, Task, TestVariant, User,
+    Attempt, AttemptAnswer, AttemptStatus, ExamType, Level, Question, Role, Task, TestVariant, User,
 )
 from app.schemas.content import GradeInput
-from app.services.audit import write_audit
-from app.services.grading import scaled_score
+from app.services.admin_grading import grade_submission
 
 router = APIRouter(prefix="/teacher", tags=["Monitor"])
 
@@ -49,6 +48,8 @@ async def writing_submissions(_: User = Depends(require_teacher), db: AsyncSessi
             # `null` (saved as empty) — both mean "nothing submitted", so
             # jsonb_typeof must be checked too, not just SQL NULL.
             func.jsonb_typeof(AttemptAnswer.student_answer) != "null",
+            # Still being written — not submitted, so not up for grading.
+            Attempt.status != AttemptStatus.IN_PROGRESS,
             (AttemptAnswer.is_correct.is_(None)) | (AttemptAnswer.graded_at >= visibility_cutoff),
         )
         # Sort by when the student actually submitted the attempt (not the
@@ -82,57 +83,9 @@ async def grade_writing(
     by teachers too — and usable on an answer the AI already scored, so a
     teacher's correction overwrites the AI's grade rather than only filling
     in ungraded ones."""
-    answer = await db.get(AttemptAnswer, answer_id)
-    if not answer:
-        raise HTTPException(404, "Submission not found.")
-    question = await db.get(Question, answer.question_id)
-    if not question:
-        raise HTTPException(404, "Question not found.")
-    if payload.points_awarded > float(question.points):
-        raise HTTPException(422, f"Points cannot exceed {float(question.points):g}.")
-    previous_points = float(answer.points_awarded or 0)
-    answer.points_awarded = payload.points_awarded
-    answer.feedback = payload.feedback
-    answer.rubric_scores = {
-        **payload.rubric_scores,
-        "annotations": [a.model_dump() for a in payload.annotations],
-    }
-    answer.graded_by = teacher.id
-    answer.is_correct = payload.points_awarded > 0
-    answer.graded_at = datetime.now(timezone.utc)
-    attempt = await db.get(Attempt, answer.attempt_id)
-    remaining = await db.scalar(select(func.count()).select_from(AttemptAnswer).where(
-        AttemptAnswer.attempt_id == answer.attempt_id,
-        AttemptAnswer.is_correct.is_(None),
-        AttemptAnswer.id != answer.id,
-    ))
-    attempt.status = AttemptStatus.PENDING_REVIEW if remaining else AttemptStatus.GRADED
-    # Re-derive the attempt total from scratch rather than adjusting by the
-    # delta — simpler and correct even if this answer was never counted
-    # before (first-time grade after AI failure).
-    total_score = await db.scalar(
-        select(func.coalesce(func.sum(AttemptAnswer.points_awarded), 0))
-        .where(AttemptAnswer.attempt_id == answer.attempt_id)
+    return await grade_submission(
+        db, teacher.id, request.client.host if request.client else None, answer_id, payload,
     )
-    max_score = await db.scalar(
-        select(func.coalesce(func.sum(Question.points), 0))
-        .join(Task, Task.id == Question.task_id)
-        .join(Section, Section.id == Task.section_id)
-        .where(Section.test_variant_id == attempt.test_variant_id, Question.is_example.is_(False))
-    )
-    attempt.total_score, attempt.max_score, attempt.percentage = scaled_score(
-        float(total_score or 0), float(max_score or 0),
-    )
-    await write_audit(
-        db, teacher.id, "submission.grade", "AttemptAnswer", str(answer.id),
-        {**payload.model_dump(), "previous_points": previous_points},
-        request.client.host if request.client else None,
-    )
-    await db.commit()
-    return {
-        "id": answer.id, "points_awarded": answer.points_awarded,
-        "attempt_status": attempt.status, "attempt_percentage": attempt.percentage,
-    }
 
 
 @router.get("/students")

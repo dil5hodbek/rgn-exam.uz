@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import require_admin
-from app.models import Attempt, AttemptAnswer, Role, TestVariant, User
+from app.models import Attempt, Role, TestVariant, User
 from app.schemas.content import (
     GradeInput, QuestionCreate, QuestionInput, ReorderTasks, ResetContent,
     ExaminerCreate, SectionInput, TaskCreate, TeacherCreate, VariantCreate, VariantUpdate,
@@ -71,9 +71,7 @@ async def overview(_: User = Depends(require_admin), db: AsyncSession = Depends(
         "students": await db.scalar(select(func.count()).select_from(User).where(User.role == Role.STUDENT)),
         "attempts": await db.scalar(select(func.count()).select_from(Attempt)),
         "tests": await db.scalar(select(func.count()).select_from(TestVariant)),
-        "pending_submissions": await db.scalar(
-            select(func.count()).select_from(AttemptAnswer).where(AttemptAnswer.is_correct.is_(None))
-        ),
+        "pending_submissions": await admin_grading.pending_count(db),
     }
 
 

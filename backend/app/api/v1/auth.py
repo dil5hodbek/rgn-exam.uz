@@ -60,7 +60,7 @@ async def issue_otp(chat_id: str, phone: str, purpose: str, user_id: str) -> Non
         await redis.setex(
             f"otp:{phone}:{purpose}",
             300,
-            json.dumps({"hash": hash_otp(code), "attempts": 0, "user_id": user_id}),
+            json.dumps({"hash": hash_otp(code), "nonce": secrets.token_hex(8), "user_id": user_id}),
         )
 
 
@@ -108,7 +108,11 @@ async def register(payload: RegisterRequest, response: Response, db: AsyncSessio
         password_hash=hash_password(payload.password),
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:  # the same number registered a moment ago
+        await db.rollback()
+        raise HTTPException(409, "An account with this phone number already exists.") from exc
     await db.refresh(user)
     set_session(response, str(user.id))
     return AuthResponse(user=user_output(user), message="Your account is ready.")
@@ -628,16 +632,17 @@ async def verify_otp(payload: OTPVerify, response: Response, db: AsyncSession = 
     if not raw:
         raise HTTPException(401, "Code not found or expired. Request a new code and share your phone in the Registon bot.")
     data = json.loads(raw)
-    data["attempts"] += 1
-    if data["attempts"] > 5:
+    # Counted with an atomic INCR (one counter per issued code), so guesses sent
+    # in parallel can't all read the same count and slip past the limit.
+    tries_key = f"otp-tries:{phone}:{payload.purpose}:{data.get('nonce', '')}"
+    async with redis_client() as redis:
+        tries = await redis.incr(tries_key)
+        await redis.expire(tries_key, 300)
+    if tries > 5:
         async with redis_client() as redis:
             await redis.delete(key)
         raise HTTPException(429, "This code is no longer valid. Request a new one.")
     if not secrets.compare_digest(data["hash"], hash_otp(payload.code)):
-        async with redis_client() as redis:
-            ttl = await redis.ttl(key)
-            if ttl > 0:
-                await redis.setex(key, ttl, json.dumps(data))
         raise HTTPException(401, "Incorrect code. Check the latest message from the Registon bot.")
     user = await db.get(User, uuid.UUID(data["user_id"]))
     if not user or not user.is_active:

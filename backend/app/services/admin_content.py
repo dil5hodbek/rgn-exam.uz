@@ -12,7 +12,7 @@ from app.schemas.content import (
 )
 from app.services.admin_media import media_payload
 from app.services.audit import write_audit
-from app.services.numbering import renumber_questions
+from app.services.numbering import is_superseded, renumber_questions
 from app.services.question_templates import validate_task_payload
 
 
@@ -321,7 +321,7 @@ async def duplicate_task(db: AsyncSession, admin_id: uuid.UUID, ip_address: str 
             case_sensitive=q.case_sensitive, normalize_spaces=q.normalize_spaces,
             order_index=q.order_index,
         )
-        for q in sorted(task.questions, key=lambda x: x.order_index)
+        for q in sorted(task.questions, key=lambda x: x.order_index) if not is_superseded(q)
     ]
     for question in new_questions:
         db.add(question)
@@ -421,5 +421,5 @@ async def delete_question(db: AsyncSession, admin_id: uuid.UUID, ip_address: str
     await db.delete(question)
     await db.flush()
     remaining = (await db.execute(select(Question).where(Question.task_id == task_id))).scalars().all()
-    renumber_questions(list(remaining))
+    renumber_questions([row for row in remaining if not is_superseded(row)])
     await db.commit()
