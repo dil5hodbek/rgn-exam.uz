@@ -33,7 +33,7 @@ from app.api.v1.catalog import exam_type_order
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import current_user, require_examiner
-from app.core.security import hash_password, normalize_username
+from app.core.security import normalize_username, set_password
 from app.models import (
     Attempt, AttemptAnswer, AttemptStatus, ContentStatus, ExamAccessGrant, ExamSession, ExamSessionParticipant,
     ExamType, GrantScope, Level, ParticipantStatus, Question, Role, Section, SessionStatus, Task, TestVariant, User,
@@ -874,7 +874,7 @@ async def update_student(
             student.username = username
             changes["username"] = username
     if payload.password:
-        student.password_hash = hash_password(payload.password)
+        set_password(student, payload.password)  # also signs the student out everywhere
         changes["password"] = "changed"
     if payload.exam_mode is not None:
         student.exam_mode_enabled = payload.exam_mode

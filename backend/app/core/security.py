@@ -40,7 +40,23 @@ def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
 
-def create_token(subject: str, token_type: str, expires_delta: timedelta, *, session_until: int | None = None) -> str:
+def set_password(user, password: str) -> None:
+    """Store a new password and revoke every session opened with the old one.
+    The version is raised in SQL, so refresh the user before reading it."""
+    user.password_hash = hash_password(password)
+    user.token_version = type(user).token_version + 1
+
+
+def token_is_current(payload: dict[str, Any], user) -> bool:
+    """False once the password changed after this token was issued. Tokens
+    from before versions existed carry none and count as version 0."""
+    return payload.get("ver", 0) == user.token_version
+
+
+def create_token(
+    subject: str, token_type: str, expires_delta: timedelta, *,
+    session_until: int | None = None, version: int = 0,
+) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": subject,
@@ -48,6 +64,7 @@ def create_token(subject: str, token_type: str, expires_delta: timedelta, *, ses
         "iat": now,
         "exp": now + expires_delta,
         "jti": secrets.token_urlsafe(16),
+        "ver": version,
     }
     if session_until is not None:
         payload["session_until"] = session_until

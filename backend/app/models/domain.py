@@ -64,6 +64,9 @@ class User(Base):
     # default; an examiner/admin can switch it off for one student.
     exam_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     password_hash: Mapped[str] = mapped_column(String(255))
+    # Raised with every new password; tokens carrying an older number are
+    # refused, which signs the account out on all other devices.
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     role: Mapped[Role] = mapped_column(Enum(Role), default=Role.STUDENT)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     theme: Mapped[str] = mapped_column(String(16), default="system")

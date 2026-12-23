@@ -4,7 +4,7 @@ from fastapi import Cookie, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import decode_token
+from app.core.security import decode_token, token_is_current
 from app.models import Role, User
 
 
@@ -19,7 +19,7 @@ async def current_user(
         user = await db.get(User, uuid.UUID(payload["sub"]))
     except (ValueError, KeyError):
         user = None
-    if not user or not user.is_active:
+    if not user or not user.is_active or not token_is_current(payload, user):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired.")
     return user
 

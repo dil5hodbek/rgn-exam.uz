@@ -19,7 +19,7 @@ from app.core.database import SessionLocal, get_db
 from app.core.deps import current_user
 from app.core.security import (
     create_token, decode_token, hash_otp, hash_password, hash_value, new_otp, normalize_phone,
-    normalize_username, verify_password,
+    normalize_username, set_password, token_is_current, verify_password,
 )
 from app.models import Attempt, Role, TelegramLink, User
 from app.services.admin_media import save_avatar_upload
@@ -78,7 +78,7 @@ def user_output(user: User) -> UserOut:
     )
 
 
-def set_session(response: Response, user_id: str, *, session_until: int | None = None) -> None:
+def set_session(response: Response, user: User, *, session_until: int | None = None) -> None:
     access_seconds = settings.access_token_minutes * 60
     refresh_seconds = settings.refresh_token_days * 86400
     if session_until is not None:
@@ -86,8 +86,9 @@ def set_session(response: Response, user_id: str, *, session_until: int | None =
         if remaining <= 0:
             raise HTTPException(401, "Session expired. Request a new link in Telegram.")
         access_seconds = refresh_seconds = remaining
-    access = create_token(user_id, "access", timedelta(seconds=access_seconds), session_until=session_until)
-    refresh = create_token(user_id, "refresh", timedelta(seconds=refresh_seconds), session_until=session_until)
+    claims = dict(session_until=session_until, version=user.token_version)
+    access = create_token(str(user.id), "access", timedelta(seconds=access_seconds), **claims)
+    refresh = create_token(str(user.id), "refresh", timedelta(seconds=refresh_seconds), **claims)
     common = dict(httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
     response.set_cookie("access_token", access, max_age=access_seconds, **common)
     response.set_cookie("refresh_token", refresh, max_age=refresh_seconds, **common)
@@ -114,7 +115,7 @@ async def register(payload: RegisterRequest, response: Response, db: AsyncSessio
         await db.rollback()
         raise HTTPException(409, "An account with this phone number already exists.") from exc
     await db.refresh(user)
-    set_session(response, str(user.id))
+    set_session(response, user)
     return AuthResponse(user=user_output(user), message="Your account is ready.")
 
 
@@ -149,7 +150,7 @@ async def login(payload: LoginRequest, request: Request, response: Response, db:
         raise HTTPException(401, "Incorrect phone number, username or password.")
     async with redis_client() as redis:
         await redis.delete(fails_key)
-    set_session(response, str(user.id))
+    set_session(response, user)
     return AuthResponse(user=user_output(user))
 
 
@@ -175,9 +176,9 @@ async def refresh_session(
         )
     except (ValueError, KeyError):
         user = None
-    if not user or not user.is_active:
+    if not user or not user.is_active or not token_is_current(payload, user):
         raise HTTPException(401, "Session expired.")
-    set_session(response, str(user.id), session_until=payload.get("session_until"))
+    set_session(response, user, session_until=payload.get("session_until"))
     return AuthResponse(user=user_output(user), message="Session refreshed.")
 
 
@@ -192,18 +193,24 @@ def handoff_key(code: str) -> str:
     return "browser-handoff:" + hashlib.sha256(code.encode()).hexdigest()
 
 
+def session_cap(request: Request) -> int | None:
+    """When the current session must end (Telegram links), if it is capped."""
+    raw = request.cookies.get("access_token")
+    if not raw:
+        return None
+    try:
+        return decode_token(raw, "access").get("session_until")
+    except ValueError:
+        return None
+
+
 @router.post("/handoff")
 async def start_handoff(request: Request, user: User = Depends(current_user)):
-    session_until = None
-    raw = request.cookies.get("access_token")
-    if raw:
-        try:
-            session_until = decode_token(raw, "access").get("session_until")
-        except ValueError:
-            session_until = None
     code = secrets.token_urlsafe(32)
     async with redis_client() as redis:
-        await redis.set(handoff_key(code), json.dumps({"user_id": str(user.id), "session_until": session_until}), ex=HANDOFF_TTL)
+        await redis.set(handoff_key(code), json.dumps({
+            "user_id": str(user.id), "session_until": session_cap(request), "ver": user.token_version,
+        }), ex=HANDOFF_TTL)
     return {"code": code, "expires_in": HANDOFF_TTL}
 
 
@@ -217,9 +224,9 @@ async def complete_handoff(payload: TelegramMagicLogin, response: Response, db: 
     user = await db.scalar(
         select(User).where(User.id == uuid.UUID(data["user_id"])).options(selectinload(User.telegram_link))
     )
-    if not user or not user.is_active:
+    if not user or not user.is_active or not token_is_current(data, user):
         raise HTTPException(401, "This account is unavailable.")
-    set_session(response, str(user.id), session_until=data.get("session_until"))
+    set_session(response, user, session_until=data.get("session_until"))
     response.headers["Cache-Control"] = "no-store"
     return AuthResponse(user=user_output(user))
 
@@ -400,9 +407,10 @@ async def telegram_sign_in_complete(
         raw = request.cookies.get(name)
         if raw:
             try:
-                subject = decode_token(raw, kind)["sub"]
+                claims = decode_token(raw, kind)
+                subject = claims["sub"]
                 account = await db.get(User, uuid.UUID(subject))
-                if account and account.is_active:
+                if account and account.is_active and token_is_current(claims, account):
                     current_user_id = subject
                     break
             except (ValueError, KeyError):
@@ -414,7 +422,7 @@ async def telegram_sign_in_complete(
     user = await db.get(User, uuid.UUID(redemption["user_id"]))
     if not user or not user.is_active:
         raise HTTPException(401, "This account is unavailable.")
-    set_session(response, str(user.id), session_until=redemption["session_until"])
+    set_session(response, user, session_until=redemption["session_until"])
     response.set_cookie("telegram_browser", browser_secret, max_age=redemption["seconds_remaining"],
                         httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
     response.headers["Cache-Control"] = "no-store"
@@ -658,7 +666,7 @@ async def verify_otp(payload: OTPVerify, response: Response, db: AsyncSession = 
             "reset_token": reset_token,
             "expires_in": 600,
         }
-    set_session(response, str(user.id))
+    set_session(response, user)
     return AuthResponse(user=user_output(user), message="Telegram verification successful.")
 
 
@@ -671,7 +679,7 @@ async def reset_password(payload: PasswordReset, db: AsyncSession = Depends(get_
     user = await db.get(User, uuid.UUID(user_id))
     if not user or not user.is_active:
         raise HTTPException(401, "This password reset session is invalid or expired.")
-    user.password_hash = hash_password(payload.password)
+    set_password(user, payload.password)
     await db.commit()
     async with redis_client() as redis:
         await redis.delete(f"password-reset:{payload.reset_token}")
@@ -696,13 +704,18 @@ async def update_me(payload: ProfileUpdate, user: User = Depends(current_user), 
 @router.post("/me/password")
 async def change_password(
     payload: PasswordChange,
+    request: Request,
+    response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(400, "Current password is incorrect.")
-    user.password_hash = hash_password(payload.new_password)
+    set_password(user, payload.new_password)
     await db.commit()
+    await db.refresh(user)
+    # Every other device is signed out now; this one gets a fresh session.
+    set_session(response, user, session_until=session_cap(request))
     return {"message": "Password changed successfully."}
 
 
