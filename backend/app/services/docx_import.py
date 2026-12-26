@@ -90,27 +90,73 @@ def _upscale_if_small(media_type: str, raw: bytes) -> tuple[str, bytes]:
         return media_type, raw
 
 
+# Marks a printed box (a framed table, a text box, a grid of single words) in
+# the lines sent to the AI, so it can tell a word box from a normal sentence.
+BOX_MARK = "[BOX] "
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_BOX_SEPARATOR = re.compile(r"\s*[|,;/•·\n\t]\s*|\s{2,}")
+
+
+def split_words(value: Any) -> list[str]:
+    """Words of a printed box, from a list or from one line of text. Multi-word
+    entries ("ice cream") stay together; repeated words are listed once."""
+    words: dict[str, str] = {}
+    for item in value if isinstance(value, list) else [value]:
+        for word in _BOX_SEPARATOR.split(str(item or "").strip()):
+            word = word.strip()
+            if word:
+                words.setdefault(word.casefold(), word)
+    return list(words.values())
+
+
+def _unmark(lines: list[str]) -> list[str]:
+    return [line.removeprefix(BOX_MARK) for line in lines]
+
+
 def _extract_lines(data: bytes) -> list[str]:
     lines, _ = _extract_lines_and_images(data)
-    return lines
+    return _unmark(lines)
+
+
+def _paragraph_text(paragraph) -> str:
+    """The paragraph's text, with a gap drawn as underlined spaces or tabs
+    turned into "___" (plain text would lose the gap altogether)."""
+    pieces, drawn_gap = [], False
+    for item in paragraph.iter_inner_content():
+        text = item.text
+        if getattr(item, "underline", None) and text and not text.strip() and (len(text) > 2 or "\t" in text):
+            text, drawn_gap = "___", True
+        pieces.append(text)
+    if not drawn_gap:
+        return paragraph.text.strip()
+    return re.sub(r"_{2,}", "___", "".join(pieces)).strip()
+
+
+def _looks_like_word_box(texts: list[str], single_cell: bool) -> bool:
+    joined = " ".join(texts)
+    if "__" in joined or len(joined.split()) > 60:
+        return False
+    if single_cell:
+        return True
+    return len(texts) >= 4 and all(
+        len(text.split()) <= 3 and not re.match(r"\(?\d", text) for text in texts
+    )
 
 
 def _extract_lines_and_images(data: bytes) -> tuple[list[str], dict[int, list[tuple[str, bytes]]]]:
-    """Like _extract_lines, but also returns any inline images embedded in
-    body paragraphs, keyed by the index of the line they immediately follow
-    (or -1 if they precede the first line). Each image is (media_type, bytes).
-    Table cell text/images are not paired (tables are rare in these docs and
-    the images list stays aligned with the paragraph-based line numbering that
-    ai_import_document's segmentation relies on)."""
+    """Every line of the document in reading order — paragraphs, tables and
+    floating text boxes where they stand on the page, so a word box stays next
+    to its exercise — plus the inline images, keyed by the index of the line
+    they immediately follow (or -1 if they precede the first line). Each image
+    is (media_type, bytes). Printed boxes are prefixed with BOX_MARK."""
     from docx import Document  # lazy import so the module loads without the dep
+    from docx.text.paragraph import Paragraph
     document = Document(BytesIO(data))
-    lines: list[str] = []
-    images: dict[int, list[tuple[str, bytes]]] = {}
-    seen: set[str] = set()
 
-    def _rel_images(paragraph) -> list[tuple[str, bytes]]:
+    def _rel_images(element) -> list[tuple[str, bytes]]:
         found: list[tuple[str, bytes]] = []
-        blips = paragraph._p.findall(
+        blips = element.findall(
             ".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
         )
         for blip in blips:
@@ -127,20 +173,66 @@ def _extract_lines_and_images(data: bytes) -> tuple[list[str], dict[int, list[tu
             found.append(_upscale_if_small(content_type, part.blob))
         return found
 
-    for paragraph in document.paragraphs:
-        text = paragraph.text.strip()
-        pics = _rel_images(paragraph)
+    Entry = tuple[str, list[tuple[str, bytes]]]
+
+    def _box(entries: list[Entry]) -> Entry:
+        texts = [text.removeprefix(BOX_MARK) for text, _ in entries if text]
+        pieces = [piece for text in texts for piece in split_words(text)]
+        return BOX_MARK + " | ".join(pieces), [pic for _, pics in entries for pic in pics]
+
+    def _table(tbl) -> list[Entry]:
+        rows = [[_collect(tc) for tc in tr.tc_lst] for tr in tbl.tr_lst]
+        everything = [entry for row in rows for cell in row for entry in cell]
+        texts = [text for text, _ in everything if text]
+        cells = sum(1 for row in rows for cell in row if any(text for text, _ in cell))
+        if texts and _looks_like_word_box(texts, single_cell=cells == 1):
+            return [_box(everything)]
+        out: list[Entry] = []
+        for row in rows:
+            filled = [cell for cell in row if cell]
+            if len(filled) > 1 and all(len(cell) == 1 for cell in filled):
+                out.append((
+                    "\t".join(cell[0][0].removeprefix(BOX_MARK) for cell in filled if cell[0][0]),
+                    [pic for cell in filled for pic in cell[0][1]],
+                ))
+            else:
+                out.extend(entry for cell in filled for entry in cell)
+        return out
+
+    def _collect(container) -> list[Entry]:
+        out: list[Entry] = []
+        for child in container.iterchildren():
+            if child.tag == f"{_W}p":
+                text = _paragraph_text(Paragraph(child, document))
+                pics = _rel_images(child)
+                if text or pics:
+                    out.append((text, pics))
+                for frame in child.iter(f"{_W}txbxContent"):
+                    parents = [parent.tag for parent in frame.iterancestors()]
+                    # Word stores every text box twice (a fallback for old versions).
+                    if _MC_FALLBACK in parents or f"{_W}txbxContent" in parents[:parents.index(f"{_W}p")]:
+                        continue
+                    inner = [(text, []) for text, _ in _collect(frame) if text]
+                    texts = [text for text, _ in inner]
+                    if texts and _looks_like_word_box(texts, single_cell=True):
+                        out.append(_box(inner))
+                    else:
+                        out.extend(inner)
+            elif child.tag == f"{_W}tbl":
+                out.extend(_table(child))
+            elif child.tag == f"{_W}sdt":
+                content = child.find(f"{_W}sdtContent")
+                if content is not None:
+                    out.extend(_collect(content))
+        return out
+
+    lines: list[str] = []
+    images: dict[int, list[tuple[str, bytes]]] = {}
+    for text, pics in _collect(document.element.body):
         if pics:
             images.setdefault(len(lines) - 1, []).extend(pics)
         if text:
             lines.append(text)
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                text = cell.text.strip()
-                if text and text not in seen:
-                    seen.add(text)
-                    lines.append(text)
     return lines, images
 
 
@@ -249,7 +341,7 @@ _AI_ALLOWED = {
     "multiple_choice", "multi_select", "true_false", "true_false_not_given",
     "gap_fill", "dropdown_gap_fill", "short_answer", "error_correction",
     "inline_alternatives", "writing", "speaking_prompt", "matching_pairs",
-    "gap_match",
+    "gap_match", "word_bank",
 }
 _MATCHING_KEYS = {"matching_pairs"}
 
@@ -259,7 +351,7 @@ You are given the raw text of ONE exercise from an English test/coursebook. Your
 1. Identify the single best question TYPE (template_key) from this exact list:
    multiple_choice, multi_select, true_false, true_false_not_given, gap_fill,
    dropdown_gap_fill, short_answer, error_correction, inline_alternatives,
-   writing, speaking_prompt, matching_pairs
+   writing, speaking_prompt, matching_pairs, word_bank
 2. Split the exercise into individual questions and pull out ONLY the question
    text (and, for choice questions, the answer options).
 
@@ -277,6 +369,9 @@ Rules:
   "word1 / word2" and leave options empty.
 - For "odd one out"/"choose the different word" groups, use multiple_choice:
   prompt is the instruction and options are the words in that group.
+- word_bank: gaps are filled with words from a printed word box. A line that
+  starts with "[BOX]" is such a box. Put EVERY word of the box in "words" and
+  never repeat the box inside a prompt.
 
 Output shape:
 - For matching_pairs:
@@ -287,7 +382,8 @@ Output shape:
 - For every other type:
   {"template_key": "gap_fill", "instructions": "...",
    "questions": [{"prompt": "...", "options": ["...", "..."]}]}
-  (options is [] when the type has no choices)
+  (options is [] when the type has no choices; add "words": ["...", "..."]
+   whenever the exercise has a word box)
 
 Return ONLY the JSON object. No markdown, no code fences, no commentary."""
 
@@ -315,7 +411,7 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
 
 def _clean_str(value: Any) -> str:
     s = str(value).strip() if value is not None else ""
-    return re.sub(r"_{2,}", "___", s)
+    return re.sub(r"_{2,}|\.{5,}|…{2,}", "___", s)
 
 
 def _normalise_ai(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -352,11 +448,28 @@ def _normalise_ai(data: dict[str, Any]) -> dict[str, Any] | None:
         questions.append({"prompt": prompt, "options": options})
     if not questions:
         return None
-    return {
+    return _with_word_box({
         "template_key": template_key,
         "instructions": instructions,
         "questions": questions,
-    }
+    }, split_words(data.get("words") or []))
+
+
+# "Use the correct form of the verbs in the box": the answer is not the printed
+# word itself, so it has to be typed — the box is only shown.
+_WORD_FORM_CHANGES = re.compile(r"\b(correct|right|past|present|plural|negative|comparative|superlative) (?:\w+ )?(form|tense|simple|continuous|perfect)", re.I)
+_MENTIONS_BOX = re.compile(r"\b(?:in|from|with|using|use) the (?:\w+ )?box\b|\bword box\b", re.I)
+
+
+def _with_word_box(draft: dict[str, Any], words: list[str]) -> dict[str, Any]:
+    """Attach the printed word box to an admin-form draft."""
+    if len(words) >= 2 and draft["template_key"] in ("gap_fill", "word_bank"):
+        draft["words"] = words
+        changes = _WORD_FORM_CHANGES.search(draft["instructions"])
+        draft["template_key"] = "gap_fill" if changes else "word_bank"
+    elif draft["template_key"] == "word_bank":
+        draft["template_key"] = "gap_fill"
+    return draft
 
 
 def _openrouter_complete(api_key: str, model: str, text: str, max_tokens: int = 4096) -> str | None:
@@ -455,12 +568,23 @@ def _ai_parse(lines: list[str]) -> dict[str, Any] | None:
 
 
 def parse_docx(data: bytes) -> dict[str, Any]:
-    lines = _extract_lines(data)
+    lines, _ = _extract_lines_and_images(data)
 
     # 1) Preferred: let Claude classify + split (when configured).
     ai = _ai_parse(lines)
     if ai:
         return ai
+
+    # The regexes would read a word box as part of a question: lift it out.
+    words: list[str] = []
+    for line in [line for line in lines if line.startswith(BOX_MARK)]:
+        found = split_words(line.removeprefix(BOX_MARK))
+        if len(found) == 1:  # words separated by single spaces
+            found = split_words(found[0].split())
+        if len(found) >= 2:
+            words = words or found
+            lines.remove(line)
+    lines = _unmark(lines)
 
     # 2) Fallback heuristics. Pick a strategy from the rubric: a "match … with …"
     # exercise is parsed into left/right columns; everything else into rows.
@@ -473,7 +597,7 @@ def parse_docx(data: bytes) -> dict[str, Any]:
             break
     if "match" in pre_instruction.lower():
         return _parse_matching(lines, pre_instruction)
-    return _parse_repeat(lines)
+    return _with_word_box(_parse_repeat(lines), words)
 
 
 def _parse_repeat(data_lines: list[str]) -> dict[str, Any]:
@@ -595,6 +719,9 @@ How these documents are laid out:
   "Function", "Reading", "Writing") are NOT exercises; use them as the
   "section" of the exercises that follow.
 - A final total such as "/100" belongs to no exercise.
+- A line starting with "[BOX]" is a printed word box. It belongs to the
+  exercise whose rubric stands right before or after it — always include that
+  line in the exercise's range.
 - IMPORTANT: if a section header (e.g. "Listening") is followed by one or more
   "[IMAGE]"-marked lines before the next section or the next typed rubric,
   that means the exercise(s) for that section were pasted in as pictures with
@@ -651,7 +778,7 @@ Given the raw text (and any attached images) of a single exercise:
 1. Choose the best template_key from this exact list:
    multiple_choice, multi_select, true_false, true_false_not_given, gap_fill,
    dropdown_gap_fill, short_answer, error_correction, inline_alternatives,
-   writing, speaking_prompt, matching_pairs, gap_match
+   writing, speaking_prompt, matching_pairs, gap_match, word_bank
 2. Split it into individual questions with their prompts and options.
 3. Extract or determine the correct answers:
    - EXAMPLES: the FIRST item of an exercise is often a pre-solved example.
@@ -679,6 +806,16 @@ Rules:
   them for multi_select).
 - true_false: correct_answer is "True" or "False".
   true_false_not_given adds "Not Given".
+- word_bank: the gaps are filled with words from a printed word box ("the words
+  in the box", "[BOX] ..." line). Put EVERY word of the box in "words", in
+  printed order and spelled exactly as printed, including extra words that are
+  never used and the crossed-out example word. correct_answer is the box word
+  for that gap, spelled as in the box. Never put the box into a prompt.
+  If the words must be CHANGED ("correct form of the verbs in the box"), use
+  gap_fill instead, but still fill "words".
+- If one sentence has several blanks, keep every ___ in the prompt and give
+  correct_answer as a list with one entry per blank, in order. Never include
+  words that are already printed between the blanks.
 - gap_fill / short_answer: correct_answer is the missing word or phrase. If
   the prompt gives the first letter ("the r..."), keep the prompt as
   "the r___" and give the full word as correct_answer.
@@ -754,6 +891,9 @@ def _build_user_content(text: str, images: list[tuple[str, bytes]], *, for_openr
     return blocks
 
 
+MAX_REPLY_TOKENS = 16000
+
+
 async def _complete_async(
     system: str, text: str, max_tokens: int | None = None, retries: int = 4,
     images: list[tuple[str, bytes]] | None = None,
@@ -771,6 +911,7 @@ async def _complete_async(
     if max_tokens is None:
         max_tokens = getattr(settings, "openrouter_max_tokens", 4096)
     images = images or []
+    short_of_credit = False
 
     for attempt in range(retries):
         if attempt:
@@ -797,6 +938,7 @@ async def _complete_async(
                     # Halve the reservation and retry.
                     if response.status_code == 402 and max_tokens > 512:
                         max_tokens = max(max_tokens // 2, 512)
+                        short_of_credit = True
                         logger.info("OpenRouter 402 — retrying with max_tokens=%s", max_tokens)
                         continue
                     # 429: free-tier models advertise how long to back off.
@@ -806,7 +948,14 @@ async def _complete_async(
                         await asyncio.sleep(retry_after)
                         continue
                     response.raise_for_status()
-                    reply = response.json()["choices"][0]["message"]["content"]
+                    choice = response.json()["choices"][0]
+                    reply = choice["message"]["content"]
+                    # Cut off mid-JSON: a long exercise needs more room.
+                    if choice.get("finish_reason") == "length" and not short_of_credit \
+                            and max_tokens < MAX_REPLY_TOKENS and attempt < retries - 1:
+                        max_tokens = min(max_tokens * 2, MAX_REPLY_TOKENS)
+                        logger.info("AI reply was cut off — retrying with max_tokens=%s", max_tokens)
+                        continue
                     if reply:
                         return reply
             elif anthropic_key:
@@ -858,7 +1007,7 @@ def _normalise_exercise(data: dict[str, Any] | None) -> dict[str, Any] | None:
         return out
 
     if template_key == "gap_match":
-        words = [_clean_str(x) for x in (data.get("words") or []) if _clean_str(x)]
+        words = split_words(data.get("words") or [])
         right = [_clean_str(x) for x in (data.get("right") or []) if _clean_str(x)]
         rows: list[dict[str, Any]] = []
         for item in data.get("questions") or []:
@@ -878,6 +1027,7 @@ def _normalise_exercise(data: dict[str, Any] | None) -> dict[str, Any] | None:
         out.update({"words": words, "right": right, "questions": rows})
         return out
 
+    out["words"] = split_words(data.get("words") or [])
     questions: list[dict[str, Any]] = []
     for item in data.get("questions") or []:
         if not isinstance(item, dict):
@@ -949,7 +1099,7 @@ async def ai_import_document(data: bytes) -> list[dict[str, Any]]:
                 found.extend(pics)
         return found
 
-    async def parse_segment(segment: dict[str, Any]) -> dict[str, Any] | None:
+    async def parse_segment(segment: dict[str, Any]) -> dict[str, Any]:
         chunk_images = _images_in_range(segment["start"], segment["end"])
         async with semaphore:
             chunk = "\n".join(lines[segment["start"]: segment["end"] + 1])
@@ -962,17 +1112,20 @@ async def ai_import_document(data: bytes) -> list[dict[str, Any]]:
                     "Read any text in the images and use it as the source for this "
                     "exercise's questions, same as if it were typed.)"
                 )
-            reply = await _complete_async(_EXERCISE_PROMPT, prompt, images=chunk_images)
-        exercise = _normalise_exercise(_extract_json(reply) if reply else None)
+            exercise = None
+            for _ in range(2):  # an unusable reply is usually fine the second time
+                reply = await _complete_async(_EXERCISE_PROMPT, prompt, images=chunk_images)
+                exercise = _normalise_exercise(_extract_json(reply) if reply else None)
+                if exercise is not None:
+                    break
         if exercise is None:
-            return None
+            exercise = {"unreadable": True}
         exercise["section"] = segment["section"]
         exercise["title"] = segment["title"]
         return exercise
 
-    results = await asyncio.gather(*(parse_segment(s) for s in segments))
-    exercises = [e for e in results if e]
-    if not exercises:
+    exercises = list(await asyncio.gather(*(parse_segment(s) for s in segments)))
+    if all(exercise.get("unreadable") for exercise in exercises):
         raise ValueError("The AI could not extract any usable exercises.")
     return exercises
 
@@ -1095,6 +1248,36 @@ def _passage_to_html(text: str) -> str | None:
 _ALT_PAIR_RE = re.compile(r"([\w'’-]+)\s*/\s*([\w'’-]+)", re.UNICODE)
 
 
+def _place_in_box(exercise: dict[str, Any], title: str, warnings: list[str]) -> tuple[str, dict[str, Any]]:
+    """Decide how a gap-fill with a printed word box is answered: dragging the
+    box words when every answer is one of them, typing (with the box on screen)
+    when the words change form. Returns (template key, interaction)."""
+    words = exercise.get("words") or []
+    if len(words) < 2:
+        if exercise["template_key"] == "word_bank" or _MENTIONS_BOX.search(exercise["instructions"]):
+            warnings.append(f"“{title}”: the word box was not found in the document — open the exercise and add its words.")
+        return "gap_fill", {"kind": "guided_input"}
+
+    printed = {word.casefold(): word for word in words}
+    used: list[str] = []
+    outside: list[str] = []
+    for question in exercise["questions"]:
+        answer = question["correct_answer"]
+        parts = answer if isinstance(answer, list) else [answer]
+        if not isinstance(answer, list) and str(answer).casefold() not in printed and "," in str(answer):
+            parts = [part.strip() for part in str(answer).split(",")]
+        parts = [printed.get(str(part).casefold(), str(part)) for part in parts if str(part).strip()]
+        question["correct_answer"] = ", ".join(parts)
+        if not question["is_example"]:
+            used += parts
+            outside += [part for part in parts if part.casefold() not in printed]
+    if outside or not used:
+        if exercise["template_key"] == "word_bank" and outside:
+            warnings.append(f"“{title}”: {', '.join(outside[:5])} not in the word box — students type the answers. Check the box.")
+        return "gap_fill", {"kind": "guided_input", "word_box": words}
+    return "word_bank", {"kind": "word_bank", "options": words, "reuse_options": len(set(used)) < len(used)}
+
+
 def build_task_payloads(exercises: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """Convert parsed exercises into TaskCreate-shaped payloads that satisfy
     validate_task_payload. Fills conservative placeholders where the AI could
@@ -1106,17 +1289,23 @@ def build_task_payloads(exercises: list[dict[str, Any]]) -> tuple[list[dict[str,
     warnings: list[str] = []
 
     for index, exercise in enumerate(exercises, start=1):
+        title_bits = [b for b in (exercise.get("section"), exercise.get("title")) if b]
+        title = (" · ".join(title_bits) or f"Exercise {index}")[:160]
+        if exercise.get("unreadable"):
+            warnings.append(f"“{title}”: could not be read — add this exercise by hand.")
+            continue
         key = exercise["template_key"]
         template = QUESTION_TEMPLATES.get(key)
         if not template:
             warnings.append(f"Exercise {index}: unknown question type '{key}' — skipped.")
             continue
+        interaction: dict[str, Any] = {"kind": template["kind"]}
+        if key in ("gap_fill", "word_bank"):
+            key, interaction = _place_in_box(exercise, title, warnings)
+            template = QUESTION_TEMPLATES[key]
         per = template.get("per", [])
-        title_bits = [b for b in (exercise.get("section"), exercise.get("title")) if b]
-        title = (" · ".join(title_bits) or f"Exercise {index}")[:160]
         uncertain_count = 0
 
-        interaction: dict[str, Any] = {"kind": template["kind"]}
         questions: list[dict[str, Any]] = []
 
         if template["mode"] == "repeat":
@@ -1171,7 +1360,7 @@ def build_task_payloads(exercises: list[dict[str, Any]]) -> tuple[list[dict[str,
                     if correct not in pair and not item["is_example"]:
                         warnings.append(f"“{title}”: question {qi} — answer not determined, defaulted to the first word.")
                 elif "correct_text" in per:
-                    text_answer = str(correct).strip() if not isinstance(correct, list) else ""
+                    text_answer = ", ".join(correct) if isinstance(correct, list) else str(correct).strip()
                     if not text_answer and not item["is_example"]:
                         text_answer = "TODO"
                         warnings.append(f"“{title}”: question {qi} — answer missing, saved as TODO. Fix it before publishing.")

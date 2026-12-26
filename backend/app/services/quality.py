@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models import ExamType, Level, Section, Task, TestVariant
 from app.services.exercise_registry import EXERCISE_REGISTRY, MANUAL_TASK_TYPES, interaction_matches_type
+from app.services.question_templates import missing_from_box
 
 
 async def quality_report(db: AsyncSession, variant_id: uuid.UUID) -> dict:
@@ -99,6 +100,11 @@ async def quality_report(db: AsyncSession, variant_id: uuid.UUID) -> dict:
             # instructions — either way it must ship with the audio.
             if re.search(r"\brecording\s*\d+", f"{task.title} {task.instructions}", re.I) and not task.media_asset_id:
                 issue(errors, scope, "Listening recording has no attached audio/video.", section.id, task.id)
+            if (
+                kind in {"guided_input", "short_answer"} and not interaction.get("word_box") and not task.media_asset_id
+                and re.search(r"\b(?:in|from) the (?:\w+ )?box\b", task.instructions, re.I)
+            ):
+                issue(warnings, scope, "The instructions mention a box, but the exercise has no word box.", section.id, task.id)
             interaction_options = interaction.get("options", [])
             option_values = [
                 str(option.get("value", "") if isinstance(option, dict) else option).strip()
@@ -170,7 +176,8 @@ async def quality_report(db: AsyncSession, variant_id: uuid.UUID) -> dict:
                         str(value).strip().casefold()
                         for value in [question.correct_answer, *question.accepted_answers]
                     }
-                    if not accepted.intersection(normalized_values):
+                    in_box = kind == "word_bank" and not missing_from_box(question.correct_answer, set(normalized_values))
+                    if not in_box and not accepted.intersection(normalized_values):
                         issue(errors, question_scope, "Answer is not present in interaction options.", section.id, task.id, question.id)
                     assigned_answers.append(str(question.correct_answer).strip().casefold())
                 if kind == "binary_choice":
@@ -182,7 +189,7 @@ async def quality_report(db: AsyncSession, variant_id: uuid.UUID) -> dict:
             if kind in {"word_bank", "matching", "matching_headings"} and not interaction.get("reuse_options", False):
                 if len(assigned_answers) != len(set(assigned_answers)):
                     issue(errors, scope, "A non-reusable interaction assigns the same option more than once.", section.id, task.id)
-                if len(option_values) < len(active_questions):
+                if len(option_values) < len(assigned_answers):
                     issue(errors, scope, "There are fewer options than question blanks.", section.id, task.id)
     if scored_questions == 0:
         issue(errors, "test", "Test has no scored questions.")

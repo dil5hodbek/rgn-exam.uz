@@ -1,4 +1,4 @@
-"""Single source of truth for the 15 admin question types.
+"""Single source of truth for the admin question types.
 
 Both the admin panel (via ``GET /admin/question-templates``) and the
 server-side save validation read from here, so the form the admin sees and the
@@ -22,7 +22,8 @@ QUESTION_TEMPLATES: dict[str, dict[str, Any]] = {
     "multi_select":         {"label": "Multi select",             "task_type": "multi_select",               "kind": "multiple_choice",    "mode": "repeat",            "per": ["prompt", "options", "correct_multi"],             "manual": False},
     "true_false":           {"label": "True / False",             "task_type": "true_false",                 "kind": "binary_choice",      "mode": "repeat",            "per": ["prompt", "correct_binary"],                       "manual": False},
     "true_false_not_given": {"label": "True / False / Not Given",  "task_type": "true_false_not_given",       "kind": "binary_choice",      "mode": "repeat",            "per": ["prompt", "correct_tfng"],                         "manual": False},
-    "gap_fill":             {"label": "Gap fill",                 "task_type": "gap_fill",                   "kind": "guided_input",       "mode": "repeat",            "per": ["prompt_gap", "correct_text", "accepted", "textcfg"], "manual": False},
+    "gap_fill":             {"label": "Gap fill",                 "task_type": "gap_fill",                   "kind": "guided_input",       "mode": "repeat",            "per": ["prompt_gap", "correct_text", "accepted", "textcfg", "word_box"], "manual": False},
+    "word_bank":            {"label": "Word box (drag the words)", "task_type": "gap_fill",                  "kind": "word_bank",          "mode": "repeat",            "per": ["prompt_gap", "correct_text", "accepted", "textcfg", "word_bank"], "manual": False},
     "dropdown_gap_fill":    {"label": "Dropdown gap fill",        "task_type": "dropdown_gap_fill",          "kind": "dropdown_gap_fill",  "mode": "repeat",            "per": ["prompt_gap", "options", "correct_single"],        "manual": False},
     "short_answer":         {"label": "Short answer",             "task_type": "short_answer",               "kind": "short_answer",       "mode": "repeat",            "per": ["prompt", "correct_text", "accepted", "textcfg"],  "manual": False},
     "error_correction":     {"label": "Error correction",         "task_type": "error_correction",           "kind": "correction",         "mode": "repeat",            "per": ["prompt", "correct_text", "accepted", "textcfg"],  "manual": False},
@@ -58,6 +59,15 @@ def _is_blank(value: Any) -> bool:
     return False
 
 
+def missing_from_box(answer: Any, box: set[str]) -> list[str]:
+    """Parts of an answer that no word in the box provides. A sentence with
+    several blanks keeps one word per blank, comma-separated."""
+    whole = str(answer or "").strip()
+    if whole.casefold() in box:
+        return []
+    return [part for part in (p.strip() for p in whole.split(",")) if part and part.casefold() not in box]
+
+
 def validate_task_payload(template_key: str, task_type: str, questions: list[dict[str, Any]],
                           interaction: dict[str, Any] | None, passage_html: str | None) -> list[str]:
     """Fail fast on save so a variantless/answerless question is never stored.
@@ -75,6 +85,13 @@ def validate_task_payload(template_key: str, task_type: str, questions: list[dic
 
     if template.get("passage") and _is_blank(passage_html):
         errors.append("Reading passage is empty.")
+
+    box = {
+        str(option.get("value") if isinstance(option, dict) else option).strip().casefold()
+        for option in interaction.get("options") or []
+    }
+    if _has(template, "word_bank") and len(box) < 2:
+        errors.append("The word box needs at least 2 words.")
 
     if mode == "repeat":
         for index, question in enumerate(questions, start=1):
@@ -97,6 +114,9 @@ def validate_task_payload(template_key: str, task_type: str, questions: list[dic
             ))
             if needs_answer and _is_blank(question.get("correct_answer")) and not is_example:
                 errors.append(f"Question {index}: correct answer is missing.")
+            elif _has(template, "word_bank") and not is_example and len(box) >= 2:
+                for word in missing_from_box(question.get("correct_answer"), box):
+                    errors.append(f"Question {index}: '{word}' is not in the word box.")
     elif mode.startswith("composite:"):
         kind = mode.split(":", 1)[1]
         if kind == "matching":

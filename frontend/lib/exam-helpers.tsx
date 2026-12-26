@@ -152,10 +152,59 @@ export function choiceGridClass(choices: string[]) {
 }
 
 export function interactionOptions(exercise: Exercise) {
-  const options = exercise.interaction?.options ?? [];
+  const { kind, options: stored, words, word_box } = exercise.interaction ?? {};
+  // Some imports kept a word bank's words under another name.
+  const options: Array<string | { value: string; label: string }> = stored?.length
+    ? stored : kind === "word_bank" ? (words?.length ? words : word_box ?? []) : [];
   return options.map((option) => typeof option === "string"
     ? { value: option, label: option }
     : option);
+}
+
+const BANK_KINDS = ["word_bank", "matching", "matching_headings"];
+
+/** Answered by placing options from a bank. With an empty bank there would be
+ * no way to answer at all, so such an exercise is typed instead. */
+export function usesBank(exercise: Exercise) {
+  return BANK_KINDS.includes(exercise.interaction?.kind ?? "") && interactionOptions(exercise).length > 0;
+}
+
+/** One value per blank of a sentence; answers are stored as "first, second". */
+export function blankValues(value: string, blanks: number) {
+  if (blanks <= 1) return [value];
+  const parts = value.split(",").map((part) => part.trim());
+  return Array.from({ length: blanks }, (_, index) => parts[index] ?? "");
+}
+
+export function withBlank(value: string, blanks: number, index: number, next: string) {
+  if (blanks <= 1) return next;
+  const parts = blankValues(value, blanks);
+  parts[index] = next.replace(/,/g, "");
+  return parts.some((part) => part.trim()) ? parts.join(", ") : "";
+}
+
+/** Bank options already placed, including the ones a solved example uses up. */
+export function usedBankOptions(exercise: Exercise, answers: Record<string, AnswerValue>) {
+  const options = interactionOptions(exercise);
+  const used = new Set<string>();
+  for (const question of exercise.questions) {
+    const text = question.is_example ? exampleAnswerText(question) : textAnswer(answers[question.id]);
+    if (!text) continue;
+    const blanks = (question.prompt.match(/_{2,}/g) ?? []).length;
+    for (const part of [text, ...blankValues(text, blanks)]) {
+      const wanted = part.trim().toLocaleLowerCase();
+      const match = options.find((option) => option.value.toLocaleLowerCase() === wanted)
+        ?? (question.is_example ? options.find((option) => option.label.toLocaleLowerCase() === wanted) : undefined);
+      if (match) used.add(match.value);
+    }
+  }
+  return used;
+}
+
+export function exerciseProgress(exercise: Exercise, answers: Record<string, AnswerValue>) {
+  const scored = scorableQuestions(exercise.questions);
+  const done = scored.filter((question) => hasAnswer(answers[question.id])).length;
+  return { done, total: scored.length, state: done === 0 && scored.length ? "empty" as const : done < scored.length ? "started" as const : "done" as const };
 }
 
 export function inlineAlternative(question: ApiQuestion) {

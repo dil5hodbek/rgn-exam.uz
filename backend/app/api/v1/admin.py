@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,7 +56,9 @@ async def parse_docx_upload(
         raise HTTPException(413, "The document is too large (max 20 MB).")
     try:
         from app.services.docx_import import parse_docx
-        result = parse_docx(data)
+        # The AI call can take a minute; on the event loop it would freeze the
+        # site for everyone.
+        result = await run_in_threadpool(parse_docx, data)
     except Exception as exc:  # pragma: no cover - malformed uploads
         raise HTTPException(422, "Could not read this .docx file.") from exc
     # Matching exercises carry their content in left/right, not questions.

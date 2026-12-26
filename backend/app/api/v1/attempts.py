@@ -28,7 +28,7 @@ from app.services.exam_access import (
     MAX_EXAM_VIOLATIONS, attempt_elapsed_seconds, can_open_variant, ensure_scope_access, ensure_session_attempt_allowed,
     attempt_pass_mark, attempt_time_limit, ensure_variant_access, remaining_seconds, session_participant_for_attempt,
 )
-from app.services.grading import grade_answer, scaled_score
+from app.services.grading import grade_answer, scaled_score, shown_answer
 
 router = APIRouter(tags=["Attempts"])
 
@@ -777,6 +777,7 @@ async def check_exercise(
             grade = grade_answer(
                 task.type, student_answer, question.correct_answer, question.accepted_answers,
                 float(question.points), question.case_sensitive, question.normalize_spaces,
+                prompt=question.prompt, instructions=task.instructions,
             )
             is_correct = grade.is_correct
         results.append({
@@ -934,6 +935,7 @@ async def finalize_attempt(db: AsyncSession, attempt: Attempt) -> dict:
                 result = grade_answer(
                     task.type, answer.student_answer, question.correct_answer, question.accepted_answers,
                     float(question.points), question.case_sensitive, question.normalize_spaces,
+                    prompt=question.prompt, instructions=task.instructions,
                 )
                 answer.is_correct, answer.points_awarded = result.is_correct, result.points
                 pending = pending or result.needs_review
@@ -996,9 +998,9 @@ async def saved_questions(user: User = Depends(current_user), db: AsyncSession =
         "prompt": question.prompt,
         "options": question.options,
         # Never during the test itself — flagging a question would reveal it.
-        "correct_answer": question.correct_answer
+        "correct_answer": shown_answer(task.metadata_json, question.prompt, question.rich_content, question.correct_answer)
         if variant.review_allowed and status != AttemptStatus.IN_PROGRESS else None,
-        "student_answer": answer.student_answer,
+        "student_answer": shown_answer(task.metadata_json, question.prompt, question.rich_content, answer.student_answer),
         "is_correct": answer.is_correct,
         "exercise_type": task.type,
         "test_title": variant.title,
@@ -1072,8 +1074,12 @@ async def attempt_result(
                         "passage_html": task.passage_html,
                         "media": media_map.get(task.media_asset_id),
                         "prompt": question.prompt,
-                        "student_answer": answer.student_answer if answer else None,
-                        "correct_answer": question.correct_answer,
+                        "student_answer": shown_answer(
+                            task.metadata_json, question.prompt, question.rich_content, answer.student_answer,
+                        ) if answer else None,
+                        "correct_answer": shown_answer(
+                            task.metadata_json, question.prompt, question.rich_content, question.correct_answer,
+                        ),
                         "is_correct": answer.is_correct if answer else False,
                         "points_awarded": float(answer.points_awarded or 0) if answer else 0,
                         "explanation": question.explanation,

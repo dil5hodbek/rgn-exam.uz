@@ -40,6 +40,7 @@ from app.models import (
 )
 from app.services.audit import write_audit
 from app.services.exercise_registry import MANUAL_TASK_TYPES
+from app.services.grading import shown_answer
 from app.services.exam_access import (
     DEFAULT_SESSION_MINUTES, MAX_EXAM_VIOLATIONS, MAX_SESSION_MINUTES, MIN_SESSION_MINUTES, generate_session_code,
     pause_attempt_clock, remaining_seconds, resume_attempt_clock, attempt_elapsed_seconds,
@@ -1077,8 +1078,12 @@ async def attempt_review(attempt_id: uuid.UUID, user: User = Depends(require_exa
                 answer = answers.get(question.id)
                 questions.append({
                     "id": question.id, "prompt": question.prompt, "options": question.options,
-                    "student_answer": answer.student_answer if answer else None,
-                    "correct_answer": None if manual else question.correct_answer,
+                    "student_answer": shown_answer(
+                        task.metadata_json, question.prompt, question.rich_content, answer.student_answer,
+                    ) if answer else None,
+                    "correct_answer": None if manual else shown_answer(
+                        task.metadata_json, question.prompt, question.rich_content, question.correct_answer,
+                    ),
                     "is_correct": answer.is_correct if answer else None,
                     "points_awarded": float(answer.points_awarded) if answer and answer.points_awarded is not None else None,
                     "max_points": float(question.points),

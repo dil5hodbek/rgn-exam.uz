@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowLeft, BookOpen, Bookmark, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, GripVertical,
-  Headphones, Lock, LogOut, Maximize, PauseCircle, PenLine, Pin, PinOff, Play, RotateCcw, Send, ShieldAlert, X, XCircle,
+  Headphones, Lock, LogOut, Maximize, PauseCircle, PenLine, Pin, PinOff, Play, RotateCcw, Send, Shuffle, ShieldAlert, X, XCircle,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AudioPlayer } from "@/components/exam/audio-player";
@@ -17,13 +17,19 @@ import { useLang } from "@/lib/i18n";
 import { sanitizeHtml } from "@/lib/sanitize";
 import { Input } from "@/components/ui/input";
 import { api, ApiError, mediaUrl } from "@/lib/api";
+import { chipTouchClass, OptionPicker, useTokenDrag } from "@/components/exam/token-dnd";
 import { cn, formatDuration } from "@/lib/utils";
 import {
   answerChoices, choiceGridClass, exampleAnswerText, hasAnswer, inlineAlternative,
-  interactionOptions, orderingTokens, renderInstructionBlocks, renumberExerciseTitle, scorableQuestions, textAnswer,
+  blankValues, exerciseProgress, interactionOptions, orderingTokens, renderInstructionBlocks, renumberExerciseTitle,
+  scorableQuestions, textAnswer, usedBankOptions, usesBank, withBlank,
   type AnswerValue, type ApiQuestion, type ApiSection, type ApiTask, type AttemptState,
   type Exercise, type ExerciseResult, type TestDetail,
 } from "@/lib/exam-helpers";
+
+// The exam tests the student's spelling: ask the phone keyboard not to correct,
+// capitalise or suggest.
+const typingProps = { autoComplete: "off", autoCorrect: "off", autoCapitalize: "none", spellCheck: false } as const;
 
 export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testId: string; resultBasePath: string; initialAttemptId?: string }) {
   const { lang, t } = useLang();
@@ -74,6 +80,19 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
   // gap_match: the currently picked token — a word from the box OR a reply letter.
   const [gapPick, setGapPick] = useState<{ pool: "word" | "reply"; value: string } | null>(null);
   useEffect(() => { setGapPick(null); }, [currentExercise]);
+  // The gap whose list of words is open.
+  const [picker, setPicker] = useState<{ questionId: string; blank: number; blanks: number } | null>(null);
+  const { drag: tokenDrag, chipProps, ghost } = useTokenDrag((slot, token) => {
+    const [questionId, blank, blanks] = slot.split("|");
+    placeToken(questionId, Number(blank), Number(blanks), token.value);
+  });
+  // Keep the open exercise's tab in view on phones.
+  const tabStripRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    const tab = strip?.children[currentExercise] as HTMLElement | undefined;
+    if (strip && tab) strip.scrollTo({ left: tab.offsetLeft - strip.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2, behavior: "smooth" });
+  }, [currentExercise, showReview, awaitingStart]);
   const [exerciseResults, setExerciseResults] = useState<ExerciseResult>({});
   const [checkedTaskIds, setCheckedTaskIds] = useState<string[]>([]);
   const [checkingExercise, setCheckingExercise] = useState(false);
@@ -598,17 +617,13 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
   }
 
   function goToExercise(index: number) {
-    if (index > 0 && !checkedTaskIds.includes(exercises[index - 1]?.id)) return;
     setCurrentExercise(index);
     setSelectedToken(null);
+    setPicker(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
     // Split screen: each half scrolls by itself — start both at the top.
     passageScrollRef.current?.scrollTo({ top: 0 });
     questionsScrollRef.current?.scrollTo({ top: 0 });
-  }
-
-  function exerciseUnlocked(index: number) {
-    return index === 0 || checkedTaskIds.includes(exercises[index - 1]?.id);
   }
 
   function guardMediaPlay(exercise: Exercise, media: HTMLMediaElement) {
@@ -673,9 +688,9 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     confirm({
       title: unanswered.length
         ? t(`${unanswered.length} ta savol javobsiz`, `${unanswered.length} unanswered`)
-        : t("Mashqni yakunlaysizmi?", "Finish this exercise?"),
+        : t("Javoblarni tekshiramizmi?", "Check your answers?"),
       description: t("Keyin javoblarni o‘zgartirib bo‘lmaydi.", "Answers can’t be changed afterwards."),
-      confirmLabel: t("Yakunlash", "Finish"),
+      confirmLabel: t("Tekshirish", "Check"),
       cancelLabel: unanswered.length ? t("Javob berish", "Answer it") : undefined,
       onCancel: unanswered.length ? () => scrollToQuestion(unanswered[0].id) : undefined,
       onConfirm: () => doCheckExercise(exercise),
@@ -712,57 +727,63 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     }
   }
 
-  function renderDropTarget(exercise: Exercise, question: ApiQuestion) {
-    const value = textAnswer(answers[question.id]);
+  function placeToken(questionId: string, blank: number, blanks: number, token: string) {
+    setAnswer(questionId, withBlank(textAnswer(answers[questionId]), blanks, blank, token));
+    setSelectedToken(null);
+    setPicker(null);
+  }
+
+  // One gap that takes a word from the bank: drag a word onto it, or pick a
+  // word and tap the gap, or tap the gap and choose from the list.
+  function renderDropTarget(exercise: Exercise, question: ApiQuestion, blank = 0, blanks = 1) {
+    const value = blankValues(textAnswer(answers[question.id]), blanks)[blank];
     const label = interactionOptions(exercise).find((option) => option.value === value)?.label ?? value;
     const result = exerciseResults[question.id];
+    const locked = lockedQuestions.has(question.id);
+    const slot = `${question.id}|${blank}|${blanks}`;
+    const over = tokenDrag?.over === slot;
     return <span
-      role="button"
-      tabIndex={0}
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={(event) => {
-        event.preventDefault();
-        const token = event.dataTransfer.getData("text/plain");
-        if (token) setAnswer(question.id, token);
-        setSelectedToken(null);
-      }}
-      onClick={() => {
-        if (selectedToken) {
-          setAnswer(question.id, selectedToken);
-          setSelectedToken(null);
-        }
-      }}
-      onKeyDown={(event) => {
-        if ((event.key === "Enter" || event.key === " ") && selectedToken) {
-          event.preventDefault();
-          setAnswer(question.id, selectedToken);
-          setSelectedToken(null);
-        }
-      }}
+      key={`slot-${blank}`}
+      data-drop-slot={locked ? undefined : slot}
+      data-drop-pool="bank"
       className={cn(
-        "mx-1 inline-flex h-9 min-w-28 max-w-full translate-y-1 items-center justify-center gap-1 rounded-lg border-2 border-dashed px-2 text-sm font-bold align-baseline transition",
+        "mx-1 inline-flex min-h-10 min-w-28 max-w-full items-stretch rounded-lg border-2 border-dashed text-sm font-bold leading-5 align-middle transition",
         result === true ? "border-emerald-400 bg-emerald-500/10 text-emerald-700"
           : result === false ? "border-red-400 bg-red-500/10 text-red-700"
-            : value ? "border-brand bg-orange-500/5 text-ink" : "border-line bg-surface text-muted hover:border-orange-300",
+            : over ? "scale-105 border-brand bg-orange-500/20 text-brand"
+              : value ? "border-brand bg-orange-500/5 text-ink"
+                : selectedToken || tokenDrag ? "border-brand/60 bg-orange-500/5 text-brand"
+                  : "border-line bg-surface text-muted hover:border-orange-300",
       )}
     >
-      <span className="max-w-48 truncate">{label || (selectedToken ? t("Shu yerga qo'yish", "Place here") : t("Javobni qo'ying", "Drop answer"))}</span>
-      {result === true && <CheckCircle2 className="h-4 w-4 shrink-0" />}
-      {result === false && <XCircle className="h-4 w-4 shrink-0" />}
-      {value && <span
-        role="button"
+      <button
+        type="button"
+        disabled={locked}
+        aria-label={t(`${questionNumbers.get(question.id)}-javob: ${label || "bo‘sh"}`, `Answer ${questionNumbers.get(question.id)}: ${label || "empty"}`)}
+        onClick={() => selectedToken ? placeToken(question.id, blank, blanks, selectedToken) : setPicker({ questionId: question.id, blank, blanks })}
+        className="flex min-w-0 flex-1 items-center justify-center gap-1 px-2.5 py-1.5 text-left"
+      >
+        <span className="min-w-0 whitespace-normal break-words">{label || (selectedToken ? t("Shu yerga qo‘yish", "Place here") : t("Tanlang", "Choose"))}</span>
+        {result === true && <CheckCircle2 className="h-4 w-4 shrink-0" />}
+        {result === false && <XCircle className="h-4 w-4 shrink-0" />}
+      </button>
+      {value && !locked && <button
+        type="button"
         aria-label={t(`${questionNumbers.get(question.id)}-javobni tozalash`, `Clear answer ${questionNumbers.get(question.id)}`)}
-        onClick={(event) => { event.stopPropagation(); setAnswer(question.id, ""); }}
-        className="rounded p-0.5 hover:bg-black/5"
-      ><X className="h-3.5 w-3.5" /></span>}
+        onClick={() => placeToken(question.id, blank, blanks, "")}
+        className="grid w-8 shrink-0 place-items-center rounded-r-md text-muted hover:bg-black/5 hover:text-ink"
+      ><X className="h-3.5 w-3.5" /></button>}
     </span>;
   }
 
   function renderPrompt(exercise: Exercise, question: ApiQuestion) {
-    if (!question.is_example && ["word_bank", "matching", "matching_headings"].includes(exercise.interaction?.kind ?? "")) {
-      const parts = question.prompt.split(/_{2,}/, 2);
-      return <p className="whitespace-pre-wrap text-base font-bold leading-9 text-ink sm:text-lg">
-        {parts[0]}{renderDropTarget(exercise, question)}{parts.length > 1 ? parts[1] : ""}
+    if (!question.is_example && usesBank(exercise)) {
+      const parts = question.prompt.split(/_{2,}/);
+      // A matching prompt takes one option however many lines are drawn in it.
+      const blanks = exercise.interaction?.kind === "word_bank" ? Math.max(1, parts.length - 1) : 1;
+      return <p className="whitespace-pre-wrap text-base font-bold leading-[3rem] text-ink sm:text-lg">
+        {Array.from({ length: blanks }, (_, blank) => [parts[blank], renderDropTarget(exercise, question, blank, blanks)])}
+        {parts.slice(blanks).join("___")}
       </p>;
     }
     const alternative = exercise.interaction?.kind === "inline_alternatives"
@@ -802,13 +823,9 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     // not one box for the whole sentence).
     if (!alternative && !answerChoices(exercise, question).length && /_{2,}/.test(question.prompt)) {
       const segments = question.prompt.split(/_{2,}/);
-      const blankValues = textAnswer(answers[question.id]).split(",").map((part) => part.trim());
-      const setBlank = (index: number, value: string) => {
-        const next = [...blankValues];
-        while (next.length < segments.length - 1) next.push("");
-        next[index] = value;
-        setAnswer(question.id, next.join(", "));
-      };
+      const stored = textAnswer(answers[question.id]);
+      const blanks = segments.length - 1;
+      const values = blankValues(stored, blanks);
       const children: ReactNode[] = [];
       segments.forEach((segment, index) => {
         if (index >= segments.length - 1) {
@@ -827,14 +844,15 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
         // "l…" rather than a bare "l", which reads as a capital "I".
         const hintPlaceholder = hintLetter ? `${hintLetter}…` : "";
         children.push(<span key={`text-${index}`}>{displaySegment}</span>);
-        const fullValue = blankValues[index] ?? "";
+        const fullValue = values[index];
         children.push(
           <input
             key={`blank-${index}`}
             aria-label={`Answer ${questionNumbers.get(question.id)} — blank ${index + 1}`}
             value={fullValue}
             placeholder={hintPlaceholder}
-            onChange={(event) => setBlank(index, event.target.value)}
+            {...typingProps}
+            onChange={(event) => setAnswer(question.id, withBlank(stored, blanks, index, event.target.value))}
             size={Math.max(3, fullValue.length || hintPlaceholder.length || 5)}
             className="mx-1 inline-block min-w-8 max-w-full rounded-lg border-2 border-line bg-canvas px-2 py-1 text-center align-baseline font-bold text-ink outline-none transition placeholder:font-bold placeholder:text-muted focus:border-brand focus:ring-4 focus:ring-orange-500/10"
           />,
@@ -906,9 +924,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
         <CheckCircle2 className="h-4 w-4 shrink-0" /> {example}
       </p>;
     }
-    if (["word_bank", "matching", "matching_headings"].includes(exercise.interaction?.kind ?? "")) {
-      return null;
-    }
+    if (usesBank(exercise)) return null;
 
     if (exercise.interaction?.kind === "inline_alternatives" && inlineAlternative(question)) {
       return null;
@@ -1017,6 +1033,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
             maximum && maximum <= 40 ? "min-h-[120px]" : "min-h-[52vh]",
           )}
           value={content}
+          {...typingProps} autoCapitalize="sentences"
           onChange={(event) => setAnswer(question.id, event.target.value)}
           placeholder={t("Javobingizni yozing…", "Write your answer…")}
         />
@@ -1026,6 +1043,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     if (exercise.type === "error_correction") {
       return <div className="mt-5"><Input
         aria-label={`Answer ${questionNumbers.get(question.id)}`}
+        {...typingProps}
         value={textAnswer(answer)}
         onChange={(event) => setAnswer(question.id, event.target.value)}
         placeholder={t("To'g'ri gapni qayta yozing…", "Rewrite the correct sentence…")}
@@ -1036,6 +1054,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     if (/_{2,}/.test(question.prompt)) return null;
     return <div className="mt-5"><Input
       aria-label={`Answer ${questionNumbers.get(question.id)}`}
+      {...typingProps}
       value={textAnswer(answer)}
       onChange={(event) => setAnswer(question.id, event.target.value)}
       placeholder={t("Javobingizni kiriting…", "Type your answer…")}
@@ -1079,6 +1098,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
                 })}</span>
               : interactionOptions(exercise).length ? renderDropTarget(exercise, question) : <input
               aria-label={`Gap ${marker}`}
+              {...typingProps}
               value={textAnswer(answers[question.id])}
               onChange={(event) => setAnswer(question.id, event.target.value)}
               className={cn(
@@ -1194,11 +1214,26 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
   const isGapMatch = exercise.interaction?.kind === "gap_match";
   const bankOptions = isGapMatch ? [] : interactionOptions(exercise);
   const reusableOptions = exercise.interaction?.reuse_options ?? true;
-  const exampleText = exercise.questions.filter((question) => question.is_example).map((question) => question.prompt.toLocaleLowerCase()).join(" ");
-  const usedOptions = new Set([
-    ...exercise.questions.map((question) => textAnswer(answers[question.id])).filter(Boolean),
-    ...bankOptions.filter((option) => exampleText.includes(option.label.toLocaleLowerCase())).map((option) => option.value),
-  ]);
+  const usedOptions = usedBankOptions(exercise, answers);
+  const pickerQuestion = picker && exercise.questions.find((question) => question.id === picker.questionId);
+  const placementLayer = <>
+    {ghost}
+    {picker && pickerQuestion && <OptionPicker
+      title={pickerQuestion.prompt.replace(/_{2,}/g, "____")}
+      options={bankOptions.map((option) => ({ ...option, used: !reusableOptions && usedOptions.has(option.value) }))}
+      value={blankValues(textAnswer(answers[picker.questionId]), picker.blanks)[picker.blank]}
+      onPick={(value) => placeToken(picker.questionId, picker.blank, picker.blanks, value)}
+      onClear={() => placeToken(picker.questionId, picker.blank, picker.blanks, "")}
+      onClose={() => setPicker(null)}
+    />}
+    {/* The picked word stays in sight while the student scrolls to its gap. */}
+    {selectedToken && <div role="status" className="fixed inset-x-0 bottom-3 z-40 flex justify-center px-4">
+      <span className="flex max-w-full items-center gap-2 rounded-xl bg-brand py-1.5 pl-4 pr-1.5 text-sm font-bold text-white shadow-lift">
+        <span className="min-w-0 truncate">{bankOptions.find((option) => option.value === selectedToken)?.label} — {t("bo‘sh joyni bosing", "tap a gap")}</span>
+        <button type="button" onClick={() => setSelectedToken(null)} aria-label={t("Bekor qilish", "Cancel")} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg hover:bg-white/15"><X className="h-4 w-4" /></button>
+      </span>
+    </div>}
+  </>;
 
   if (awaitingStart) {
     const total = scorableQuestions(questions).length;
@@ -1217,6 +1252,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
           <ul className="mt-6 space-y-3 text-left text-sm font-semibold text-ink">
             {examMode && <li className="flex items-center gap-3"><Maximize className="h-4 w-4 shrink-0 text-brand" />{t("To‘liq ekranda o‘tadi.", "Runs in fullscreen.")}</li>}
             {examMode && <li className="flex items-center gap-3"><ShieldAlert className="h-4 w-4 shrink-0 text-brand" />{t(`Boshqa oynaga o‘tish — ogohlantirish. ${maxViolations} tasida imtihon yakunlanadi.`, `Leaving the exam is a warning. ${maxViolations} end it.`)}</li>}
+            <li className="flex items-center gap-3"><Shuffle className="h-4 w-4 shrink-0 text-brand" />{t("Mashqlarni istalgan tartibda bajaring va qaytib o‘zgartiring.", "Do the exercises in any order and come back to change answers.")}</li>
             <li className="flex items-center gap-3"><Check className="h-4 w-4 shrink-0 text-brand" />{t("Javoblar o‘zi saqlanadi.", "Answers save automatically.")}</li>
           </ul>
           <BrowserAdvice className="mt-6" />
@@ -1248,10 +1284,15 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     <div className="mt-7 space-y-5">{test.sections.map((section) => {
       const sectionExercises = exercises.map((item, index) => ({ item, index })).filter(({ item }) => item.section.id === section.id);
       return <section key={section.id}><h2 className="text-sm font-extrabold text-ink">{section.title}</h2><div className="mt-2 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{sectionExercises.map(({ item, index }) => {
-        const itemQuestions = scorableQuestions(item.questions);
-        const done = itemQuestions.filter((question) => hasAnswer(answers[question.id])).length;
-        const unlocked = exerciseUnlocked(index);
-        return <button key={item.id} disabled={!unlocked} onClick={() => { goToExercise(index); setShowReview(false); }} className={cn("rounded-xl border p-4 text-left disabled:cursor-not-allowed disabled:opacity-45", done === itemQuestions.length ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10" : "border-orange-300 bg-orange-50 text-orange-700 dark:bg-orange-500/10")}><span className="flex items-center gap-2 text-sm font-extrabold">{!unlocked && <Lock className="h-3.5 w-3.5" />}{item.title}</span><span className="mt-1 block text-xs">{t(`${done}/${itemQuestions.length} ta javob berildi`, `${done}/${itemQuestions.length} answered`)}</span></button>;
+        const { done, total, state } = exerciseProgress(item, answers);
+        const marks = item.questions.filter((question) => flagged.includes(question.id)).length;
+        return <button key={item.id} onClick={() => { goToExercise(index); setShowReview(false); }} className={cn("rounded-xl border p-4 text-left transition hover:shadow-sm",
+          state === "done" ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10"
+            : state === "started" ? "border-orange-300 bg-orange-50 text-orange-700 dark:bg-orange-500/10"
+              : "border-red-300 bg-red-50 text-red-700 dark:bg-red-500/10")}>
+          <span className="flex items-center gap-2 text-sm font-extrabold">{state === "done" && <Check className="h-4 w-4 shrink-0" />}{item.title}</span>
+          <span className="mt-1 flex items-center gap-2 text-xs">{t(`${done}/${total} ta javob berildi`, `${done}/${total} answered`)}{marks > 0 && <span className="inline-flex items-center gap-1"><Bookmark className="h-3 w-3 fill-current" />{marks}</span>}</span>
+        </button>;
       })}</div></section>;
     })}</div>
     {error && <p className="mt-5 text-sm font-semibold text-red-600">{error}</p>}
@@ -1269,6 +1310,7 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
     {timeBanner}
     {lockdownOverlay}
     {protection}
+    {placementLayer}
     {/* split: a reading/writing panel is on screen — the page stops scrolling
         and the panel and the questions each scroll on their own. */}
     <div className={cn("exam-screen min-h-[100dvh] bg-surface xl:flex xl:h-[100dvh] xl:flex-col xl:overflow-hidden", split && "flex h-[100dvh] flex-col overflow-hidden")}>
@@ -1358,10 +1400,9 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
             const sectionQuestions = scorableQuestions(sectionExercises.flatMap(({ item }) => item.questions));
             return <div key={section.id} className="mt-4"><div className="flex items-center justify-between px-2"><p className="text-sm font-extrabold text-ink">{section.title}</p><span className="text-[11px] font-bold text-muted">{sectionQuestions.filter((question) => hasAnswer(answers[question.id])).length}/{sectionQuestions.length}</span></div><div className="mt-2 space-y-1">{sectionExercises.map(({ item, index }) => {
               const itemQuestions = scorableQuestions(item.questions);
-              const done = itemQuestions.filter((question) => hasAnswer(answers[question.id])).length;
-              const unlocked = exerciseUnlocked(index);
+              const { done, state } = exerciseProgress(item, answers);
               return <div key={item.id}>
-                <button disabled={!unlocked} onClick={() => goToExercise(index)} className={cn("flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40", index === currentExercise ? "bg-brand text-white shadow-md shadow-orange-500/20" : "bg-surface text-ink hover:bg-orange-500/5")}><span className="flex min-w-0 items-center gap-2 truncate pr-2">{!unlocked && <Lock className="h-3 w-3 shrink-0" />}{item.title}</span><span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px]", index === currentExercise ? "bg-white/15 text-white" : done === itemQuestions.length ? "bg-emerald-500/10 text-emerald-600" : "text-muted")}>{done}/{itemQuestions.length}</span></button>
+                <button aria-current={index === currentExercise ? "step" : undefined} onClick={() => goToExercise(index)} className={cn("flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-bold transition", index === currentExercise ? "bg-brand text-white shadow-md shadow-orange-500/20" : "bg-surface text-ink hover:bg-orange-500/5")}><span className="flex min-w-0 items-center gap-2 truncate pr-2">{state === "done" && <Check className="h-3.5 w-3.5 shrink-0" />}{item.title}</span><span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px]", index === currentExercise ? "bg-white/15 text-white" : state === "done" ? "bg-emerald-500/10 text-emerald-600" : state === "started" ? "bg-orange-500/10 text-brand" : "text-muted")}>{done}/{itemQuestions.length}</span></button>
                 {/* Question palette: jump to any question, colour = its status. */}
                 {index === currentExercise && itemQuestions.length > 0 && <div className="mb-1 mt-1.5 grid grid-cols-6 gap-1 px-0.5">
                   {itemQuestions.map((q) => {
@@ -1411,7 +1452,24 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
       </div>
 
       <main className={cn("min-w-0 xl:flex xl:h-full xl:flex-1 xl:flex-col xl:overflow-hidden", split && "flex min-h-0 flex-1 flex-col")}>
-        <div className={cn("mb-3 flex shrink-0 gap-2 overflow-x-auto pb-2 xl:hidden", split && "mb-2 pb-1")}>{exercises.map((item, index) => { const unlocked = exerciseUnlocked(index); return <button key={item.id} disabled={!unlocked} onClick={() => goToExercise(index)} className={cn("flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-40", index === currentExercise ? "bg-brand text-white" : "border border-line bg-canvas text-muted")}>{!unlocked && <Lock className="h-3 w-3" />}{item.title}</button>; })}</div>
+        <nav ref={tabStripRef} aria-label={t("Mashqlar", "Exercises")} className={cn("mb-3 flex shrink-0 gap-2 overflow-x-auto pb-2 xl:hidden", split && "mb-2 pb-1")}>
+          {exercises.map((item, index) => {
+            const progress = exerciseProgress(item, answers);
+            const current = index === currentExercise;
+            return <button key={item.id} type="button" aria-current={current ? "step" : undefined} onClick={() => goToExercise(index)} className={cn(
+              "flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold",
+              current ? "border-brand bg-brand text-white"
+                : progress.state === "done" ? "border-emerald-300 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : progress.state === "started" ? "border-orange-300 bg-orange-500/[.06] text-ink"
+                    : "border-line bg-canvas text-muted",
+            )}>
+              {progress.state === "done" && <Check className="h-3.5 w-3.5 shrink-0" />}
+              <span className="max-w-40 truncate">{item.title}</span>
+              {progress.total > 0 && progress.state !== "done" && <span className="shrink-0 tabular-nums opacity-80">{progress.done}/{progress.total}</span>}
+            </button>;
+          })}
+          <button type="button" onClick={() => setShowReview(true)} className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-2 text-xs font-bold text-ink"><Send className="h-3.5 w-3.5" />{t("Topshirish", "Submit")}</button>
+        </nav>
 
         {exercise.media && !exercise.media.mime_type.startsWith("audio/") && <div className="mb-2.5 shrink-0 rounded-2xl border border-line bg-canvas p-2.5">
           {exercise.media.mime_type.startsWith("image/") ? <img className="max-h-72 w-full rounded-xl object-contain" src={mediaUrl(exercise.media.url)} alt={exercise.media.file_name} /> : <>
@@ -1546,37 +1604,35 @@ export function ExamRunner({ testId, resultBasePath, initialAttemptId }: { testI
                   : firstUnanswered
                     ? <button type="button" onClick={() => scrollToQuestion(firstUnanswered.id)} className="order-first text-center text-xs font-bold text-brand underline-offset-4 hover:underline sm:order-none">{t(`${exerciseQuestions.length - exerciseAnswered} ta javobsiz — ko‘rsatish`, `${exerciseQuestions.length - exerciseAnswered} unanswered — show`)}</button>
                     : <span className="order-first text-center text-xs font-bold text-muted sm:order-none">{t(`${exerciseAnswered}/${exerciseQuestions.length} ta javob`, `${exerciseAnswered}/${exerciseQuestions.length} answered`)}</span>}
-                {!checkedTaskIds.includes(exercise.id)
-                  ? <Button variant="secondary" onClick={() => checkExercise(exercise)} disabled={checkingExercise}><Check className="h-4 w-4" /> {checkingExercise ? t("Saqlanmoqda…", "Saving…") : t("Mashqni yakunlash", "Finish exercise")}</Button>
-                  : currentExercise < exercises.length - 1
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  {/* Practice can check an exercise straight away. An examiner
+                      exam shows no verdicts, so there is nothing to check. */}
+                  {!proctored && !exerciseChecked && <Button variant="secondary" onClick={() => checkExercise(exercise)} disabled={checkingExercise}><Check className="h-4 w-4" /> {checkingExercise ? t("Tekshirilmoqda…", "Checking…") : t("Javoblarni tekshirish", "Check answers")}</Button>}
+                  {currentExercise < exercises.length - 1
                     ? <Button onClick={() => goToExercise(currentExercise + 1)}>{t("Keyingi mashq", "Next exercise")} <ChevronRight className="h-4 w-4" /></Button>
                     : <Button onClick={() => setShowReview(true)}>{t("Topshirishga o‘tish", "Review & submit")} <ChevronRight className="h-4 w-4" /></Button>}
+                </div>
               </div>
             </div>
 
             {bankOptions.length > 0 && <aside className="exam-word-bank order-first mb-5 rounded-2xl border border-orange-200 bg-orange-500/[.035] p-4">
-              <div className="flex items-center justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-brand">{exercise.interaction?.kind === "matching" ? t("Gapiruvchilar", "Speakers") : t("So'zlar banki", "Word bank")}</p><p className="mt-1 text-[11px] leading-4 text-muted">{reusableOptions ? t("Qayta ishlatsa bo‘ladi.", "Reusable.") : t("Har biri bir marta.", "Use each once.")}</p></div><GripVertical className="h-5 w-5 text-orange-300" /></div>
+              <div className="flex items-center justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-brand">{exercise.interaction?.kind === "word_bank" ? t("So‘zlar qutisi", "Word box") : t("Javob variantlari", "Options")}</p><p className="mt-1 text-xs leading-5 text-muted">{t("Bosib turib bo‘sh joyga torting yoki bo‘sh joyni bosib tanlang.", "Hold and drag a word to a gap, or tap a gap to choose.")} {reusableOptions ? t("Qayta ishlatsa bo‘ladi.", "Reusable.") : t("Har biri bir marta.", "Use each once.")}</p></div><GripVertical className="h-5 w-5 text-orange-300" /></div>
               <div className="exam-bank-options mt-4 flex flex-wrap gap-2">{bankOptions.map((option) => {
                 const used = !reusableOptions && usedOptions.has(option.value);
                 const selected = selectedToken === option.value;
                 return <button
                   type="button"
                   key={option.value}
-                  draggable={!used && !exerciseChecked}
                   disabled={used || exerciseChecked}
-                  onDragStart={(event) => {
-                    event.dataTransfer.setData("text/plain", option.value);
-                    setSelectedToken(option.value);
-                  }}
+                  {...chipProps({ value: option.value, label: option.label, pool: "bank" })}
                   onClick={() => setSelectedToken(selected ? null : option.value)}
                   className={cn(
-                    "flex items-center gap-2 rounded-xl border bg-canvas px-3 py-2 text-left text-sm font-bold transition",
+                    chipTouchClass, "flex min-h-10 items-center gap-2 rounded-xl border bg-canvas px-3 py-2 text-left text-sm font-bold transition",
                     selected ? "border-brand text-brand ring-2 ring-orange-500/10" : "border-line text-ink hover:border-orange-300",
                     used && "cursor-not-allowed text-muted line-through opacity-45",
                   )}
                 ><GripVertical className="h-3.5 w-3.5 shrink-0 text-muted" /><span>{option.label}</span></button>;
               })}</div>
-              {selectedToken && <p className="mt-3 rounded-lg bg-brand px-3 py-2 text-[11px] font-bold text-white">{t("Tanlandi", "Selected")}: {bankOptions.find((option) => option.value === selectedToken)?.label}</p>}
               {!exerciseChecked && <button type="button" onClick={() => {
                 setAnswers((current) => ({
                   ...current,

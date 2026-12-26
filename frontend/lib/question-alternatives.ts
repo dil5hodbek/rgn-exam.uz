@@ -40,6 +40,34 @@ export function locateAlternatives(prompt: string, options: string[]) {
   return tryOrder(a, b) || tryOrder(b, a);
 }
 
+// Words of a printed word box, as the admin types or pastes them.
+export function splitWordBox(text: string) {
+  const words = new Map<string, string>();
+  for (const raw of text.split(/[,;/|•·\n\t]|\s{2,}/)) {
+    const word = raw.trim();
+    if (word && !words.has(word.toLowerCase())) words.set(word.toLowerCase(), word);
+  }
+  return [...words.values()];
+}
+
+// Parts of an answer ("salt, pepper" for two blanks) no word in the box provides.
+export function answersOutsideBox(answer: string, words: string[]) {
+  const box = new Set(words.map((word) => word.trim().toLowerCase()));
+  if (box.has(answer.trim().toLowerCase())) return [];
+  return answer.split(",").map((part) => part.trim()).filter((part) => part && !box.has(part.toLowerCase()));
+}
+
+// The editor re-letters options a, b, c… when it saves, so a stored match
+// ("James", "C") has to be translated to the letter of the option it means.
+export function optionLetter(options: Array<string | { value: string; label: string }>, stored: unknown) {
+  const wanted = String(stored ?? "").trim().toLowerCase();
+  const find = (read: (option: string | { value: string; label: string }) => string) =>
+    options.findIndex((option) => read(option).trim().toLowerCase() === wanted);
+  const byValue = find((option) => (typeof option === "string" ? option : option.value));
+  const index = byValue >= 0 ? byValue : find((option) => (typeof option === "string" ? option : option.label));
+  return index >= 0 ? String.fromCharCode(97 + index) : undefined;
+}
+
 // Falls back to parsing "word1 / word2" straight out of the sentence when
 // there's no usable stored options yet (a brand-new question). Kept in sync
 // with the parsing logic in build().

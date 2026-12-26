@@ -58,3 +58,20 @@ def test_gap_match_valid_payload_passes():
 def test_unknown_template_is_rejected():
     errors = validate_task_payload("no_such_type", "gap_fill", [], {}, None)
     assert errors
+
+
+def _word_bank(options, *answers):
+    return validate_task_payload(
+        "word_bank", "gap_fill", [_question(correct_answer=answer) for answer in answers],
+        {"kind": "word_bank", "options": options}, None,
+    )
+
+
+def test_word_bank_needs_words_in_the_box():
+    assert any("word box" in error.lower() for error in _word_bank([], "mum"))
+
+
+def test_word_bank_answer_must_be_in_the_box():
+    assert any("'dad'" in error for error in _word_bank(["mum", "often"], "dad"))
+    assert _word_bank(["mum", "often"], "Mum") == []
+    assert _word_bank(["mum", "often"], "mum, often") == []

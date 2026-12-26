@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { RichTextField } from "@/components/admin/rich-text-editor";
 import { api } from "@/lib/api";
 import {
-  emptyQ, locateAlternatives, matchAlternatives, shuffleQuestionOrder, type Question,
+  answersOutsideBox, emptyQ, locateAlternatives, matchAlternatives, optionLetter, shuffleQuestionOrder, splitWordBox, type Question,
 } from "@/lib/question-alternatives";
 
 // ── Types coming from GET /admin/question-templates (the single source of
@@ -32,7 +32,7 @@ type ExistingQuestion = {
 };
 type ExistingTask = {
   id: string; title: string; type: string; instructions: string; passage_html?: string | null;
-  interaction?: { kind?: string; options?: Array<string | { value: string; label: string }>; reuse_options?: boolean; template?: string; min_words?: number; max_words?: number; prep_seconds?: number; rubric?: string };
+  interaction?: { kind?: string; options?: Array<string | { value: string; label: string }>; reuse_options?: boolean; template?: string; words?: string[]; word_box?: string[]; min_words?: number; max_words?: number; prep_seconds?: number; rubric?: string };
   media?: { id?: string; file_name: string; mime_type?: string; url?: string } | null;
   questions: ExistingQuestion[];
 };
@@ -41,6 +41,9 @@ const inputClass = "w-full rounded-lg border border-line bg-canvas px-3 py-2 tex
 const taClass = `${inputClass} min-h-[52px] resize-y`;
 const dashBtn = "rounded-lg border border-dashed border-line px-3 py-1 text-xs font-semibold text-brand hover:bg-surface";
 const letter = (i: number) => String.fromCharCode(97 + i);
+
+type GapMatchRow = { prompt: string; word: string; reply: string; isExample: boolean };
+const emptyGmRow = (): GapMatchRow => ({ prompt: "", word: "", reply: "", isExample: false });
 
 export function ExerciseBuilder({
   testId, label, exerciseNumber, task, onClose, onSaved,
@@ -72,6 +75,9 @@ export function ExerciseBuilder({
   const [mRight, setMRight] = useState(["", ""]);
   const [mMap, setMMap] = useState<Record<number, string>>({});
   const [reuse, setReuse] = useState(false);
+  // Printed word box: dragged from (word_bank, gap_match) or only shown (gap_fill).
+  const [wordBox, setWordBox] = useState("");
+  const [gmRows, setGmRows] = useState<GapMatchRow[]>([emptyGmRow(), emptyGmRow()]);
   const [orderItems, setOrderItems] = useState(["", ""]);
   const [clozeText, setClozeText] = useState("");
   const [clozeGaps, setClozeGaps] = useState([{ n: 1, answer: "", options: "" }]);
@@ -116,6 +122,8 @@ export function ExerciseBuilder({
       if (d.mRight) setMRight(d.mRight);
       if (d.mMap) setMMap(d.mMap);
       if (d.reuse != null) setReuse(d.reuse);
+      if (d.wordBox != null) setWordBox(d.wordBox);
+      if (Array.isArray(d.gmRows)) setGmRows(d.gmRows);
       if (d.orderItems) setOrderItems(d.orderItems);
       if (d.clozeText != null) setClozeText(d.clozeText);
       if (d.clozeGaps) setClozeGaps(d.clozeGaps);
@@ -132,11 +140,11 @@ export function ExerciseBuilder({
     try {
       localStorage.setItem(draftKey, JSON.stringify({
         type, instructions, passage, minWords, maxWords, prep, rubric,
-        questions, mLeft, mRight, mMap, reuse, orderItems, clozeText, clozeGaps, media,
+        questions, mLeft, mRight, mMap, reuse, wordBox, gmRows, orderItems, clozeText, clozeGaps, media,
       }));
     } catch { /* storage full or unavailable */ }
   }, [draftKey, ready, type, instructions, passage, minWords, maxWords, prep, rubric,
-      questions, mLeft, mRight, mMap, reuse, orderItems, clozeText, clozeGaps, media]);
+      questions, mLeft, mRight, mMap, reuse, wordBox, gmRows, orderItems, clozeText, clozeGaps, media]);
 
   // Fill every field from an existing exercise so the admin edits, not recreates.
   function hydrate(loaded: Templates) {
@@ -158,6 +166,12 @@ export function ExerciseBuilder({
     if (it.max_words != null) setMaxWords(it.max_words);
     if (it.prep_seconds != null) setPrep(it.prep_seconds);
     if (typeof it.rubric === "string") setRubric(it.rubric);
+    const boxWords = [it.options, it.words, it.word_box].find((list) => list?.length) ?? [];
+    if (kind === "gap_match") setWordBox((it.words ?? []).join("\n"));
+    else if (kind === "word_bank" || it.word_box?.length) {
+      setWordBox(boxWords.map((o) => (typeof o === "string" ? o : o.label)).join("\n"));
+    }
+    setReuse(!!it.reuse_options);
 
     const mode = tplE?.mode ?? "repeat";
     const perE = (f: string) => tplE?.per?.includes(f) ?? false;
@@ -192,9 +206,17 @@ export function ExerciseBuilder({
         setMRight(options.length ? options.map((o) => (typeof o === "string" ? o : o.label)) : ["", ""]);
         setMLeft(sorted.length ? sorted.map((q) => q.prompt ?? "") : ["", ""]);
         const map: Record<number, string> = {};
-        sorted.forEach((q, i) => { if (q.correct_answer != null) map[i] = String(q.correct_answer); });
+        sorted.forEach((q, i) => { const match = optionLetter(options, q.correct_answer); if (match) map[i] = match; });
         setMMap(map);
-        setReuse(!!it.reuse_options);
+      } else if (comp === "gapmatch") {
+        const options = it.options ?? [];
+        setMRight(options.length ? options.map((o) => (typeof o === "string" ? o : o.label)) : ["", ""]);
+        const rows: GapMatchRow[] = [];
+        for (let i = 0; i < sorted.length; i += 2) rows.push({
+          prompt: sorted[i].prompt ?? "", word: String(sorted[i].correct_answer ?? ""),
+          reply: optionLetter(options, sorted[i + 1]?.correct_answer) ?? "", isExample: !!sorted[i].is_example,
+        });
+        setGmRows(rows.length ? rows : [emptyGmRow(), emptyGmRow()]);
       } else if (comp === "ordering" || comp === "wordorder") {
         const seq = sorted[0]?.correct_answer;
         setOrderItems(Array.isArray(seq) && seq.length ? seq.map(String) : ["", ""]);
@@ -243,6 +265,7 @@ export function ExerciseBuilder({
         return { prompt: p, correct: idx >= 0 ? mRight[idx] : "", options: mRight.filter(Boolean), isExample: false };
       });
     }
+    if (comp === "gapmatch") return gmRows.map((row) => ({ prompt: row.prompt, correct: row.word, options: [], isExample: row.isExample }));
     if (comp === "ordering" || comp === "wordorder") {
       const items = orderItems.filter(Boolean);
       if (!items.length) return [];
@@ -296,6 +319,10 @@ export function ExerciseBuilder({
         if (idx >= 0) map[i] = letter(idx);
       });
       setMMap(map);
+    } else if (comp2 === "gapmatch") {
+      setGmRows(withContent.length
+        ? withContent.map((item) => ({ prompt: item.prompt, word: item.correct, reply: "", isExample: item.isExample }))
+        : [emptyGmRow(), emptyGmRow()]);
     } else if (comp2 === "ordering" || comp2 === "wordorder") {
       const flat = withContent.flatMap((i) => (i.options.length ? i.options : i.prompt ? [i.prompt] : []));
       setOrderItems(flat.length >= 2 ? flat : ["", ""]);
@@ -336,11 +363,12 @@ export function ExerciseBuilder({
     try {
       const form = new FormData();
       form.append("file", file);
-      const r = await api<{ template_key: string; instructions: string; questions: { prompt: string; options: string[] }[]; left?: string[]; right?: string[] }>(
+      const r = await api<{ template_key: string; instructions: string; questions: { prompt: string; options: string[] }[]; words?: string[]; left?: string[]; right?: string[] }>(
         "/admin/parse-docx", { method: "POST", body: form },
       );
       if (r.template_key && templates[r.template_key]) setType(r.template_key);
       if (r.instructions) setInstructions(r.instructions);
+      if (r.words?.length) setWordBox(r.words.join("\n"));
       // Matching: fill the two columns; the admin sets the correct pairs.
       if (r.template_key === "matching_pairs" && (r.left?.length || r.right?.length)) {
         setMLeft(r.left?.length ? r.left : ["", ""]);
@@ -355,7 +383,7 @@ export function ExerciseBuilder({
           if (opts.length) item.options = opts.length >= 2 ? opts : [...opts, ""];
           return item;
         }));
-        setImportNote(`Imported ${r.questions.length} question(s). Review the type, mark answers, and add media.`);
+        setImportNote(`Imported ${r.questions.length} question(s)${r.words?.length ? ` and a word box of ${r.words.length} words` : ""}. Review the type, mark answers, and add media.`);
       }
     } catch (reason) {
       const msg = reason instanceof Error ? reason.message : "";
@@ -365,12 +393,33 @@ export function ExerciseBuilder({
     }
   }
 
+  // Points, example flag and accepted answers have no field in the composite
+  // editors; carry them over instead of resetting them on every save.
+  function keptFields(prompt: string) {
+    const original = task?.questions.find((q) => (q.prompt ?? "").trim() === prompt);
+    if (!original) return {};
+    const { points, is_example, accepted_answers, explanation, case_sensitive, normalize_spaces } = original;
+    return { points: points || 1, is_example, accepted_answers, explanation, case_sensitive, normalize_spaces };
+  }
+
   function build() {
     if (!tpl) return null;
     const errs: string[] = [];
     if (!instructions.trim()) errs.push("Instructions are empty.");
 
-    const interaction: Record<string, unknown> = { kind: tpl.kind };
+    // Same exercise kind: keep the settings this form has no field for.
+    const kept = task?.interaction?.kind === tpl.kind ? task.interaction : {};
+    const interaction: Record<string, unknown> = { ...kept, kind: tpl.kind };
+    const words = splitWordBox(wordBox);
+    if (per("word_box")) {
+      if (words.length) interaction.word_box = words; else delete interaction.word_box;
+    }
+    if (per("word_bank")) {
+      if (words.length < 2) errs.push("The word box needs at least 2 words.");
+      interaction.options = words;
+      interaction.reuse_options = reuse;
+      delete interaction.words; delete interaction.word_box;
+    }
     if (tpl.ex_words) { interaction.min_words = +minWords; interaction.max_words = +maxWords; interaction.manual_review = true; }
     if (tpl.ex_prep) { interaction.prep_seconds = +prep; interaction.manual_review = true; }
 
@@ -413,6 +462,8 @@ export function ExerciseBuilder({
         if (per("correct_text")) {
           if (!q.correctText.trim() && !q.isExample) errs.push(`Question ${num}: correct answer is missing.`);
           it.correct_answer = q.correctText.trim();
+          if (per("word_bank") && !q.isExample && words.length >= 2)
+            answersOutsideBox(q.correctText, words).forEach((word) => errs.push(`Question ${num}: "${word}" is not in the word box.`));
         }
         if (per("correct_alt")) {
           // Prefer the already-known option values (from a prior save, or a
@@ -452,7 +503,24 @@ export function ExerciseBuilder({
       interaction.reuse_options = reuse;
       L.forEach((p, i) => {
         if (mMap[i] == null) errs.push(`Prompt ${i + 1}: no match selected.`);
-        out.push({ order_index: i + 1, prompt: p, correct_answer: mMap[i] ?? null });
+        out.push({ ...keptFields(p), order_index: i + 1, prompt: p, correct_answer: mMap[i] ?? null });
+      });
+    } else if (comp === "gapmatch") {
+      const replies = mRight.map((x) => x.trim()).filter(Boolean);
+      const rows = gmRows.filter((row) => row.prompt.trim());
+      if (words.length < 2) errs.push("The word box needs at least 2 words.");
+      if (replies.length < 2) errs.push("At least 2 replies are required.");
+      if (rows.length < 2) errs.push("At least 2 questions are required.");
+      interaction.words = words;
+      interaction.options = replies.map((label, i) => ({ value: letter(i), label }));
+      interaction.reuse_options = replies.length < rows.length;
+      rows.forEach((row, i) => {
+        const prompt = row.prompt.trim();
+        if (!row.word.trim()) errs.push(`Question ${i + 1}: the word is missing.`);
+        else answersOutsideBox(row.word, words).forEach((word) => errs.push(`Question ${i + 1}: "${word}" is not in the word box.`));
+        if (!row.reply) errs.push(`Question ${i + 1}: no reply selected.`);
+        out.push({ ...keptFields(prompt), order_index: i * 2 + 1, prompt, correct_answer: row.word.trim(), is_example: row.isExample });
+        out.push({ ...keptFields(`Reply · ${prompt}`), order_index: i * 2 + 2, prompt: `Reply · ${prompt}`, correct_answer: row.reply });
       });
     } else if (comp === "ordering" || comp === "wordorder") {
       const items = orderItems.map((x) => x.trim()).filter(Boolean);
@@ -468,7 +536,7 @@ export function ExerciseBuilder({
       clozeGaps.forEach((g, i) => {
         if (!g.answer.trim()) errs.push(`{{${g.n}}}: answer is missing.`);
         const o = g.options.split("/").map((s) => s.trim()).filter(Boolean);
-        out.push({ order_index: i + 1, prompt: `Gap ${g.n}`, correct_answer: g.answer.trim(), options: o.length ? o : [] });
+        out.push({ ...keptFields(`Gap ${g.n}`), order_index: i + 1, prompt: `Gap ${g.n}`, correct_answer: g.answer.trim(), options: o.length ? o : [] });
       });
     }
 
@@ -565,6 +633,53 @@ export function ExerciseBuilder({
               {media && <span className="text-xs font-semibold text-emerald-600">✓ {media.name} <button onClick={() => setMedia(null)} className="text-muted">×</button></span>}
             </div>
           </div>
+
+          {/* ── word box ── */}
+          {(per("word_box") || per("word_bank") || comp === "gapmatch") && <div className="rounded-2xl border border-line bg-canvas p-4">
+            <label className="block text-xs font-bold text-muted">Word box{per("word_box") ? " (optional — shown to the student, who types the answers)" : " — the student drags these words into the gaps"}
+              <textarea value={wordBox} onChange={(e) => setWordBox(e.target.value)} className={`${taClass} mt-1`} placeholder="angry, careful, bread — one per line or separated by commas" />
+            </label>
+            {splitWordBox(wordBox).length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{splitWordBox(wordBox).map((word) => <span key={word} className="rounded-lg border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink">{word}</span>)}</div>}
+            <div className="mt-2.5 flex flex-wrap items-center gap-4">
+              <button type="button" className={dashBtn} onClick={() => {
+                const answers = isRepeat ? questions.map((q) => q.correctText) : gmRows.map((row) => row.word);
+                setWordBox((current) => splitWordBox([current, ...answers].join("\n")).sort((a, b) => a.localeCompare(b)).join("\n"));
+              }}>+ Add the correct answers to the box</button>
+              {per("word_bank") && <label className="flex items-center gap-1.5 text-xs text-muted"><input type="checkbox" checked={reuse} onChange={(e) => setReuse(e.target.checked)} /> Words can be reused</label>}
+            </div>
+            {per("word_box") && splitWordBox(wordBox).length >= 2 && <p className="mt-2 text-[11px] text-muted">If the words are used unchanged, choose the type “{templates.word_bank?.label}” so students can drag them.</p>}
+          </div>}
+
+          {/* ── COMPOSITE: word box + replies ── */}
+          {comp === "gapmatch" && <div className="space-y-3">
+            <div className="rounded-xl border border-line bg-canvas p-3">
+              <p className="mb-2 text-xs font-bold text-muted">Replies (a, b, c…)</p>
+              {mRight.map((v, i) => <div key={i} className="mb-1.5 flex items-center gap-1.5">
+                <span className="w-4 font-mono text-xs text-muted">{letter(i)}</span>
+                <input value={v} placeholder={`Reply ${letter(i)}`} onChange={(e) => { const n = [...mRight]; n[i] = e.target.value; setMRight(n); }} className={`${inputClass} py-1.5`} />
+                <button type="button" aria-label="Remove reply" onClick={() => setMRight(mRight.filter((_, j) => j !== i))} className="text-muted hover:text-ink">×</button>
+              </div>)}
+              <button type="button" onClick={() => setMRight([...mRight, ""])} className={dashBtn}>+ reply</button>
+            </div>
+            <div className="rounded-xl border border-line bg-canvas p-3">
+              <p className="mb-2 text-xs font-bold text-muted">Questions → word for the gap → matching reply</p>
+              {gmRows.map((row, i) => {
+                const patch = (next: Partial<GapMatchRow>) => setGmRows(gmRows.map((r, j) => (j === i ? { ...r, ...next } : r)));
+                return <div key={i} className="mb-2 flex flex-wrap items-center gap-1.5">
+                  <span className="w-5 font-mono text-xs text-muted">{i + 1}</span>
+                  <input value={row.prompt} placeholder="What does your ___ do?" onChange={(e) => patch({ prompt: e.target.value })} className={`${inputClass} min-w-48 flex-1 py-1.5`} />
+                  <input value={row.word} placeholder="word" onChange={(e) => patch({ word: e.target.value })} className={`${inputClass} w-28 py-1.5`} />
+                  <select aria-label="Matching reply" value={row.reply} onChange={(e) => patch({ reply: e.target.value })} className={`${inputClass} w-14 cursor-pointer px-1 py-1.5`}>
+                    <option value="">→</option>
+                    {mRight.map((_, j) => <option key={j} value={letter(j)}>{letter(j)}</option>)}
+                  </select>
+                  <label className="flex items-center gap-1 text-xs text-muted"><input type="checkbox" checked={row.isExample} onChange={(e) => patch({ isExample: e.target.checked })} /> e.g.</label>
+                  <button type="button" aria-label="Remove question" onClick={() => setGmRows(gmRows.filter((_, j) => j !== i))} className="text-muted hover:text-ink">×</button>
+                </div>;
+              })}
+              <button type="button" onClick={() => setGmRows([...gmRows, emptyGmRow()])} className={dashBtn}>+ question</button>
+            </div>
+          </div>}
 
           {/* ── REPEAT questions ── */}
           {isRepeat && <div className="space-y-2">

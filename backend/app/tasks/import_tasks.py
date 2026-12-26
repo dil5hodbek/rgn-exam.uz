@@ -189,6 +189,11 @@ async def _run_answers_import_body(job_id, variant_id, data, admin_id, SessionLo
                         for i, o in enumerate(opts)
                     )
                     structure.append(f"  right options: {labels}")
+                box = interaction.get("options") if kind == "word_bank" else interaction.get("word_box")
+                if box:
+                    structure.append(
+                        "  word box: " + ", ".join(str(w.get("label") if isinstance(w, dict) else w) for w in box)
+                    )
                 if kind == "gap_match":
                     structure.append(f"  word box: {', '.join(interaction.get('words') or [])}")
                     structure.append(

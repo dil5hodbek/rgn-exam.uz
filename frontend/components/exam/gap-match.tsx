@@ -1,11 +1,13 @@
 "use client";
 
-import type { DragEvent as ReactDragEvent } from "react";
+import { useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import {
-  exampleAnswerText, hasAnswer, interactionOptions, textAnswer,
+  exampleAnswerText, interactionOptions, textAnswer,
   type AnswerValue, type ApiQuestion, type Exercise, type ExerciseResult,
 } from "@/lib/exam-helpers";
+import { chipTouchClass, OptionPicker, useTokenDrag } from "@/components/exam/token-dnd";
+import { useLang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 type GapPick = { pool: "word" | "reply"; value: string } | null;
@@ -23,13 +25,19 @@ export function GapMatch({
   setGapPick: (value: GapPick) => void;
   setAnswer: (questionId: string, answer: AnswerValue) => void;
 }) {
+  const { t } = useLang();
+  // The gap whose list of words / replies is open.
+  const [open, setOpen] = useState<{ question: ApiQuestion; pool: "word" | "reply"; title: string } | null>(null);
+  const { drag, chipProps, ghost } = useTokenDrag((slot, token) => fill(slot, token.value));
   const sorted = [...exercise.questions].sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
   const rows: { word: ApiQuestion; reply: ApiQuestion }[] = [];
   for (let i = 0; i + 1 < sorted.length; i += 2) rows.push({ word: sorted[i], reply: sorted[i + 1] });
-  const words = exercise.interaction?.words ?? [];
+  const words = [...new Set(exercise.interaction?.words ?? [])];
+  // Fewer replies than questions: some reply answers more than one of them.
+  const reusable = exercise.interaction?.reuse_options ?? false;
   const replies = interactionOptions(exercise);
   const usedWords = new Set(rows.map(({ word }) => (word.is_example ? exampleAnswerText(word) : textAnswer(answers[word.id]))).filter(Boolean));
-  const usedReplies = new Set(rows.map(({ reply }) => textAnswer(answers[reply.id])).filter(Boolean));
+  const usedReplies = new Set(reusable ? [] : rows.map(({ reply }) => textAnswer(answers[reply.id])).filter(Boolean));
 
   const slotClass = (filled: boolean, result: boolean | null | undefined, receptive: boolean) => cn(
     "inline-flex min-h-9 max-w-full items-center justify-center gap-1.5 rounded-lg border-2 border-dashed px-2.5 py-1 text-sm font-bold align-baseline transition",
@@ -40,52 +48,44 @@ export function GapMatch({
       : "border-line bg-surface text-muted hover:border-orange-300",
   );
 
-  function place(question: ApiQuestion, pool: "word" | "reply") {
-    if (gapPick?.pool === pool) {
-      setAnswer(question.id, gapPick.value);
-      setGapPick(null);
-    } else if (hasAnswer(answers[question.id])) {
-      setAnswer(question.id, "");
-    }
+  function fill(questionId: string, value: string) {
+    setAnswer(questionId, value);
+    setGapPick(null);
+    setOpen(null);
   }
 
-  // Chips can be dragged with the cursor and dropped on a slot; clicking
-  // (pick → place) still works everywhere, including touch screens.
-  const dragProps = (pool: "word" | "reply", value: string) => ({
-    draggable: true,
-    onDragStart: (event: ReactDragEvent) => {
-      event.dataTransfer.setData("text/plain", JSON.stringify({ pool, value }));
-      event.dataTransfer.effectAllowed = "move";
-      setGapPick({ pool, value });
-    },
-    onDragEnd: () => setGapPick(null),
-  });
-  const dropProps = (question: ApiQuestion, pool: "word" | "reply") => ({
-    onDragOver: (event: ReactDragEvent) => { if (gapPick?.pool === pool) event.preventDefault(); },
-    onDrop: (event: ReactDragEvent) => {
-      event.preventDefault();
-      try {
-        const data = JSON.parse(event.dataTransfer.getData("text/plain"));
-        if (data?.pool === pool && typeof data.value === "string") setAnswer(question.id, data.value);
-      } catch { /* not one of our chips */ }
-      setGapPick(null);
-    },
-  });
+  function place(question: ApiQuestion, pool: "word" | "reply", title: string) {
+    if (gapPick?.pool === pool) fill(question.id, gapPick.value);
+    else setOpen({ question, pool, title });
+  }
+
+  const receptive = (pool: "word" | "reply") => gapPick?.pool === pool || drag?.token.pool === pool;
 
   return <div className="gap-match-layout space-y-4">
+    {ghost}
+    {open && <OptionPicker
+      title={open.title}
+      options={open.pool === "word"
+        ? words.map((word) => ({ value: word, label: word, used: usedWords.has(word) }))
+        : replies.map((option) => ({ value: option.value, label: `${option.value}) ${option.label}`, used: usedReplies.has(option.value) }))}
+      value={textAnswer(answers[open.question.id])}
+      onPick={(value) => fill(open.question.id, value)}
+      onClear={() => fill(open.question.id, "")}
+      onClose={() => setOpen(null)}
+    />}
     {/* Word box — left column */}
     <aside className="rounded-2xl border border-orange-200 bg-orange-500/[.035] p-4">
-      <p className="text-xs font-bold uppercase tracking-wider text-brand">Word box</p>
-      <p className="mt-1 text-[11px] leading-4 text-muted">Pick a word, then click a gap. Each word is used once.</p>
+      <p className="text-xs font-bold uppercase tracking-wider text-brand">{t("So‘zlar qutisi", "Word box")}</p>
+      <p className="mt-1 text-xs leading-5 text-muted">{t("Bosib turib bo‘sh joyga torting yoki bo‘sh joyni bosib tanlang. Har bir so‘z bir marta.", "Hold and drag a word to a gap, or tap a gap to choose. Each word once.")}</p>
       <div className="mt-3 flex flex-wrap gap-2">
         {words.map((word) => {
           const used = usedWords.has(word);
           const picked = gapPick?.pool === "word" && gapPick.value === word;
           return <button key={word} type="button" disabled={used}
-            {...(used ? {} : dragProps("word", word))}
+            {...chipProps({ value: word, label: word, pool: "word" })}
             onClick={() => setGapPick(picked ? null : { pool: "word", value: word })}
             className={cn(
-              "rounded-lg border-2 px-3 py-2 text-left text-sm font-bold transition",
+              chipTouchClass, "min-h-10 rounded-lg border-2 px-3 py-2 text-left text-sm font-bold transition",
               used ? "cursor-not-allowed border-line bg-surface text-muted/40 line-through"
                 : picked ? "cursor-grabbing border-brand bg-brand text-white shadow-md shadow-orange-500/25"
                 : "cursor-grab border-line bg-canvas text-ink hover:border-brand hover:text-brand active:cursor-grabbing",
@@ -111,24 +111,24 @@ export function GapMatch({
                 {parts[0]}
                 {word.is_example
                   ? <span className="mx-1 inline-flex min-w-16 justify-center border-b-2 border-sky-400 px-1 font-extrabold text-sky-600">{wordValue}</span>
-                  : <button type="button" onClick={() => place(word, "word")} {...dropProps(word, "word")} className={cn("mx-1", slotClass(!!wordValue, wordResult, gapPick?.pool === "word"))}>
-                      {wordValue || "word"}
+                  : <button type="button" onClick={() => place(word, "word", word.prompt)} data-drop-slot={word.id} data-drop-pool="word" className={cn("mx-1", slotClass(!!wordValue, wordResult, receptive("word")), drag?.over === word.id && "scale-105 bg-orange-500/20")}>
+                      {wordValue || t("so‘z", "word")}
                       {wordResult === true && <CheckCircle2 className="h-4 w-4 shrink-0" />}
                       {wordResult === false && <XCircle className="h-4 w-4 shrink-0" />}
                     </button>}
                 {parts.slice(1).join("___")}
               </p>
               <div className="mt-2.5 flex items-center gap-2" id={`q-${reply.id}`}>
-                <span className="text-[11px] font-bold uppercase tracking-wide text-muted">Reply</span>
-                <button type="button" onClick={() => place(reply, "reply")} {...dropProps(reply, "reply")} className={slotClass(!!replyValue, replyResult, gapPick?.pool === "reply")}>
+                <span className="text-[11px] font-bold uppercase tracking-wide text-muted">{t("Javob", "Reply")}</span>
+                <button type="button" onClick={() => place(reply, "reply", word.prompt)} data-drop-slot={reply.id} data-drop-pool="reply" className={cn(slotClass(!!replyValue, replyResult, receptive("reply")), "text-left", drag?.over === reply.id && "scale-105 bg-orange-500/20")}>
                   {replyValue
-                    ? <><b className="shrink-0 text-brand">{replyValue})</b><span className="truncate">{replyLabel}</span></>
-                    : "match the reply"}
+                    ? <><b className="shrink-0 text-brand">{replyValue})</b><span className="min-w-0">{replyLabel}</span></>
+                    : t("javobni tanlang", "match the reply")}
                   {replyResult === true && <CheckCircle2 className="h-4 w-4 shrink-0" />}
                   {replyResult === false && <XCircle className="h-4 w-4 shrink-0" />}
                 </button>
               </div>
-              {word.is_example && <p className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-sky-500/10 px-3 py-1 text-xs font-bold text-sky-600"><CheckCircle2 className="h-3.5 w-3.5" /> Example word — not scored</p>}
+              {word.is_example && <p className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-sky-500/10 px-3 py-1 text-xs font-bold text-sky-600"><CheckCircle2 className="h-3.5 w-3.5" /> {t("Namuna — baholanmaydi", "Example word — not scored")}</p>}
             </div>
           </div>
         </article>;
@@ -137,17 +137,17 @@ export function GapMatch({
 
     {/* Replies — right column */}
     <aside className="rounded-2xl border border-orange-200 bg-orange-500/[.035] p-4">
-      <p className="text-xs font-bold uppercase tracking-wider text-brand">Replies</p>
-      <p className="mt-1 text-[11px] leading-4 text-muted">Pick a reply, then click “match the reply” under a question.</p>
+      <p className="text-xs font-bold uppercase tracking-wider text-brand">{t("Javoblar", "Replies")}</p>
+      <p className="mt-1 text-xs leading-5 text-muted">{t("Har bir savol ostiga mos javobni qo‘ying.", "Match a reply to each question.")}</p>
       <div className="mt-3 space-y-2">
         {replies.map((option) => {
           const used = usedReplies.has(option.value);
           const picked = gapPick?.pool === "reply" && gapPick.value === option.value;
           return <button key={option.value} type="button" disabled={used}
-            {...(used ? {} : dragProps("reply", option.value))}
+            {...chipProps({ value: option.value, label: `${option.value}) ${option.label}`, pool: "reply" })}
             onClick={() => setGapPick(picked ? null : { pool: "reply", value: option.value })}
             className={cn(
-              "flex w-full items-start gap-2 rounded-lg border-2 p-2.5 text-left text-xs font-semibold leading-5 transition",
+              chipTouchClass, "flex w-full items-start gap-2 rounded-lg border-2 p-2.5 text-left text-xs font-semibold leading-5 transition",
               used ? "cursor-not-allowed border-line bg-surface text-muted/40"
                 : picked ? "cursor-grabbing border-brand bg-brand text-white shadow-md shadow-orange-500/25"
                 : "cursor-grab border-line bg-canvas text-ink hover:border-brand active:cursor-grabbing",
