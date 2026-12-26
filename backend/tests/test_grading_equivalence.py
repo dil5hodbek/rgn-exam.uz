@@ -99,3 +99,65 @@ OPTIONS = [{"value": "a", "label": "home early."}, {"value": "b", "label": "the 
 def test_matching_answers_are_shown_as_text(kind, prompt, rich, value, shown):
     from app.services.grading import shown_answer
     assert shown_answer({"interaction": {"kind": kind, "options": OPTIONS}}, prompt, rich, value) == shown
+
+
+# ── words whose first letters are printed ("l___ at one o'clock") ───────────
+
+FIRST_LETTER = "Complete the sentences with the correct words. The first letter is given."
+
+
+@pytest.mark.parametrize("prompt, key, given, correct", [
+    ("We usually have l___ at one o'clock.", "lunch", "lunch", True),
+    ("We usually have l___ at one o'clock.", "lunch", "unch", True),
+    ("I have a sh___ every morning.", "shower", "ower", True),
+    ("Children shouldn't drink s__ d____.", "soft drinks", "oft, rinks", True),
+    ("Children shouldn't drink s__ d____.", "soft drinks", "soft, rinks", True),
+    ("Do you g___ o___ with your friends?", "go out", "o, ut", True),
+    ("We usually have l___ at one o'clock.", "lunch", "inner", False),
+    ("We usually have l___ at one o'clock.", "lunch", "", False),
+    ("We usually have l___ at one o'clock.", "lunch", "l", False),
+    # A word standing before the blank is not part of the answer.
+    ("Have a ___ day.", "alone", "lone", False),
+    ("I eat fast food ___.", "food", "", False),
+])
+def test_the_rest_of_a_started_word_counts(prompt, key, given, correct):
+    result = grade_answer("gap_fill", given, key, [], 1, prompt=prompt, instructions=FIRST_LETTER)
+    assert result.is_correct is correct
+
+
+@pytest.mark.parametrize(("given", "prompt", "key", "verdict"), [
+    # Copied unchanged, or copied with a slip of the finger: nothing was corrected.
+    ("Every student in the class have completed the task.", "Every student in the class have completed the task.",
+     "Every student in the class has completed the task.", False),
+    ("every studnet in the class have completed the task", "Every student in the class have completed the task.",
+     "Every student in the class has completed the task.", False),
+    ("He didn't pass the exam, nevertheless he was very well prepared.", "He didn't pass the exam, nevertheless he was very well prepared.",
+     "He didn't pass the exam. Nevertheless, he was very well prepared.", False),
+    # Corrected, with a typo in a word that was not the point of the sentence.
+    ("Every studnet in the class has completed the task.", "Every student in the class have completed the task.",
+     "Every student in the class has completed the task.", True),
+    ("It is important to learn English for future succes.", "It is important to learning English for future success.",
+     "It is important to learn English for future success.", True),
+    # Another correction than the key: a person decides, it is never credited blindly.
+    ("It was James that broke the window during the game.", "It was James which broke the window during the game.",
+     "It was James who broke the window during the game.", None),
+    ("Something else entirely.", "It was James which broke the window during the game.",
+     "It was James who broke the window during the game.", False),
+])
+def test_error_correction_needs_the_correction(given, prompt, key, verdict):
+    assert grade_answer("error_correction", given, key, [], 1, prompt=prompt).is_correct is verdict
+
+
+def test_error_correction_tolerates_a_typo_in_an_accepted_answer():
+    assert grade_answer(
+        "error_correction", "It was James that broke the wnidow during the game.",
+        "It was James who broke the window during the game.", ["It was James that broke the window during the game."], 1,
+        prompt="It was James which broke the window during the game.",
+    ).is_correct is True
+
+
+def test_word_order_must_be_right():
+    assert grade_answer(
+        "error_correction", "They always do their the homework in evening.", "They always do their homework in the evening.",
+        [], 1, prompt="always they their homework in do evening the.",
+    ).is_correct is not True

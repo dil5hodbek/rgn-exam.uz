@@ -44,6 +44,9 @@ AMBIGUOUS_CONTRACTION = re.compile(rf"\b({CONTRACTING_WORDS})'(s|d)\b", re.I)
 AMBIGUOUS_MEANINGS = {"s": ("is", "has"), "d": ("would", "had")}
 
 BLANK = re.compile(r"_{2,}")
+WORD = re.compile(r"[\w']+")
+# "l___ at one o'clock": letters printed right before the blank start the word.
+STARTED_BLANK = re.compile(r"(?<![^\W_])([^\W\d_]{1,3})(?=_{2,})")
 KEY_SEPARATOR = re.compile(r"\s*(?:,|;|/|\.{2,}|…|_{2,})\s*")
 
 
@@ -135,6 +138,58 @@ def same_blanks(given: str, key: str, prompt: str) -> bool:
     return bool(full_forms(sentence) & full_forms(key))
 
 
+def completed_words(given: str, prompt: str) -> list[str]:
+    """Readings of an answer whose first letters are printed on the page: the
+    student may type the whole word ("lunch") or only the rest ("unch")."""
+    starts = []
+    for blank in BLANK.finditer(prompt):
+        printed = STARTED_BLANK.search(prompt[:blank.end()], max(0, blank.start() - 4))
+        starts.append(printed.group(1) if printed else "")
+    parts = [part.strip() for part in given.split(",")] if len(starts) > 1 else [given.strip()]
+    if not any(starts) or len(parts) != len(starts) or not all(parts):
+        return []
+    readings = product(*[(part, start + part) if start else (part,) for part, start in zip(parts, starts)])
+    return [", ".join(reading) for reading in readings][1:]
+
+
+def same_words(given: str, target: str, other: str) -> bool:
+    """`given` is the sentence `target`, give or take typos. The words in which
+    `target` differs from `other` (the correction itself) must be exact."""
+    for target_text in full_forms(target):
+        wanted = WORD.findall(target_text)
+        for other_text in full_forms(other):
+            rest = WORD.findall(other_text)
+            if wanted == rest:  # only the punctuation differs
+                continue
+            for given_text in full_forms(given):
+                words = WORD.findall(given_text)
+                if len(words) == len(wanted) and all(
+                    word == want or (
+                        want in rest and word not in rest and word[-1] == want[-1]
+                        and SequenceMatcher(None, word, want).ratio() >= 0.75
+                    )
+                    for word, want in zip(words, wanted)
+                ):
+                    return True
+    return False
+
+
+def grade_correction(given: str, keys: list[str], prompt: str, points: float) -> GradeResult:
+    """A rewritten sentence. It differs from the wrong one by a word or two, so
+    being similar to the key proves nothing: the correction must be there."""
+    if given in keys:
+        return GradeResult(True, points)
+    if prompt and given.rstrip(".!? ") == prompt.rstrip(".!? "):
+        return GradeResult(False, 0)
+    if any(same_words(given, key, prompt) for key in keys):
+        return GradeResult(True, points)
+    if any(same_words(given, prompt, key) for key in keys):
+        return GradeResult(False, 0)
+    if max(SequenceMatcher(None, given, key).ratio() for key in keys) >= 0.72:
+        return GradeResult(None, None, True)
+    return GradeResult(False, 0)
+
+
 def grade_answer(
     question_type: str,
     student_answer: Any,
@@ -169,12 +224,7 @@ def grade_answer(
             return GradeResult(True, points)
 
     if question_type == "error_correction" and isinstance(given, str) and isinstance(correct, str):
-        ratio = SequenceMatcher(None, given, correct).ratio()
-        if ratio >= 0.94:
-            return GradeResult(True, points)
-        if ratio >= 0.72:
-            return GradeResult(None, None, True)
-        return GradeResult(False, 0)
+        return grade_correction(given, keys, normalize(prompt, case_sensitive, collapse_spaces), points)
 
     if question_type == "multi_select":
         matched = set(given or []) == set(correct or [])
@@ -193,4 +243,13 @@ def grade_answer(
                     spoken & full_forms(unjoin_blanks(key)) or same_blanks(given, key, printed)
                     for key in keys
                 )
+        if not matched and question_type in BLANK_JOINED_TYPES and isinstance(given, str):
+            plain_prompt = STARTED_BLANK.sub("", prompt)
+            matched = any(
+                grade_answer(
+                    question_type, reading, correct_answer, accepted_answers, points,
+                    case_sensitive, collapse_spaces, plain_prompt, instructions,
+                ).is_correct
+                for reading in completed_words(given, prompt)
+            )
     return GradeResult(matched, points if matched else 0)
